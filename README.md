@@ -7,8 +7,8 @@ hour, day, month or in total.
 Built with Python, FastAPI and PostgreSQL 15+. It is designed for 50M+ events
 with heavy concurrent reads and writes.
 
-> Status: early work in progress. Batch ingest works; the hourly rollup and
-> usage queries are not built yet.
+> Status: early work in progress. Batch ingest and the hourly rollup work;
+> the usage query endpoint is not built yet.
 
 ## Design
 
@@ -42,6 +42,9 @@ This starts:
   then exits.
 - `api`: the HTTP API on `127.0.0.1:8000`. Starts only after `migrate` has
   finished successfully.
+- `worker`: folds queued usage deltas into the hourly rollup and keeps event
+  partitions in place. `docker compose stop worker` lets it finish the fold
+  in progress before it exits.
 
 Check that it is up:
 
@@ -94,6 +97,17 @@ offset and fall within the last 35 days (up to 5 minutes ahead). See
 
 On the host, the same commands run as `uv run usage-meter create-tenant acme`
 and so on, using `OWNER_DATABASE_URL`.
+
+### Checking the rollup
+
+`verify-rollup` compares the hourly rollup (plus deltas not yet folded) with
+the raw events, in one consistent snapshot, and exits 1 on any mismatch:
+
+```sh
+docker compose run --rm migrate usage-meter verify-rollup
+docker compose run --rm migrate usage-meter verify-rollup --tenant 1 \
+  --from 2026-12-01T00:00:00Z --to 2026-12-02T00:00:00Z
+```
 
 ### Database roles and the initdb script
 

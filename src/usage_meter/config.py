@@ -46,6 +46,11 @@ class Settings(BaseSettings):
     # Tolerated client clock skew: occurred_at may be this far in the future.
     future_skew_seconds: int = Field(default=300, ge=0)
 
+    # Rollup worker: deltas folded per statement, and the pause when a fold
+    # comes back less than full.
+    worker_batch_size: int = Field(default=5000, ge=1)
+    worker_idle_sleep: float = Field(default=0.5, gt=0)
+
     log_level: LogLevel = "info"
 
     @model_validator(mode="after")

@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import asyncpg
+from usage_meter.db import DbConn
 
 # Partitions are kept this many months past the current (UTC) month.
 MONTHS_AHEAD = 3
 
 
-async def ensure_event_partitions(
-    conn: asyncpg.Connection[asyncpg.Record], accept_window_days: int
-) -> int:
+async def ensure_event_partitions(conn: DbConn, accept_window_days: int) -> int:
     """Ensure partitions from the month of (now - window) to MONTHS_AHEAD months ahead.
 
     Runs as meter_owner. Returns how many partitions were created; months that

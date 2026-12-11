@@ -147,3 +147,15 @@ async def app_pool(migrated_db: PgDatabase) -> AsyncIterator[asyncpg.Pool]:
     pool = await asyncpg.create_pool(migrated_db.app_dsn, min_size=1, max_size=2)
     yield pool
     await pool.close()
+
+
+@pytest.fixture
+def cli_env(migrated_db: PgDatabase, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Point Settings at the test database for both the CLI and the app."""
+    monkeypatch.setenv("OWNER_DATABASE_URL", migrated_db.owner_dsn)
+    monkeypatch.setenv("APP_DATABASE_URL", migrated_db.app_dsn)
+    monkeypatch.setenv("DB_POOL_MIN", "1")
+    monkeypatch.setenv("DB_POOL_MAX", "2")
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()

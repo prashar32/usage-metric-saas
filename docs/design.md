@@ -215,6 +215,9 @@ Validation (any failure rejects the whole batch with 422 and per-index errors):
   must not contain NUL characters (`jsonb` cannot store `\u0000`) or
   non-finite numbers. Stored, not aggregated.
 
+The request schema is declared with `openapi_extra` (the endpoint reads the
+raw body itself), so it shows in `/docs`.
+
 Errors use FastAPI's standard 422 shape, with the batch index in each `loc`:
 `{"detail": [{"loc": ["body", "events", 3, "value"], "msg": "...", "type": "..."}]}`.
 Input values are not echoed back.
@@ -233,9 +236,8 @@ with a different meter or value is a client bug: the first write wins and the
 event counts as a duplicate. Within one batch, the first occurrence wins.
 
 The insert is one statement inside a short transaction, opened by the
-`tenant_txn` helper (`BEGIN` plus `set_config`). The statement below is the
-final form. Until the rollup lands (commit 7), it ends after the events
-insert with `SELECT count(*)` over the inserted rows.
+`tenant_txn` helper (`BEGIN` plus `set_config`). The statement below is what
+the code runs.
 
 ```sql
 BEGIN;
@@ -331,14 +333,25 @@ Why it is correct:
 - Deltas from uncommitted ingests are not visible yet and get folded in a
   later round.
 
-The worker also:
+In the code, `upserted` is one more CTE (`... RETURNING 1`) and the statement
+ends with `SELECT (SELECT count(*) FROM drained), (SELECT count(*) FROM
+upserted)`, so the worker knows whether the batch was full. It is still one
+statement, so one transaction.
+
+The worker (`usage-meter worker`, the `worker` compose service, as
+`meter_owner` on one connection) also:
 
 - Keeps event partitions in place from the month of
   `now() - ACCEPT_WINDOW_DAYS` to 3 months ahead, at startup and then hourly
-  (section 8). This runs under `pg_try_advisory_lock`, so only one worker does
-  DDL at a time.
-- Logs rollup lag (`now() - min(created_at)` in `rollup_pending`) and the queue
-  depth on each idle tick.
+  (section 8). Concurrent workers are safe: `ensure_events_partition` takes
+  its own advisory lock on the create path.
+- Logs rollup lag (`now() - min(created_at)` in `rollup_pending`), the queue
+  depth and the deltas folded since the last report on idle ticks, at most
+  every 10 s so an idle worker does not log twice a second.
+- On SIGTERM or SIGINT, finishes the fold in progress and exits 0.
+- Does not reconnect: a database error ends the process, and the supervisor
+  (compose `restart: unless-stopped`) starts a new one. Nothing is lost,
+  because a fold that did not commit leaves its deltas pending.
 
 ## 6. Read path
 
@@ -516,10 +529,15 @@ service must either wait that long or handle adjustments.
     older than the newest applied one, or the connected role is not the
     database owner. Applied migrations are never edited; fixes go in a new
     file.
-- `usage-meter verify-rollup [--tenant] [--from --to]`: in one statement,
-  compares the raw aggregates from `events` with `usage_hourly` plus
-  `rollup_pending`, per tenant, meter and bucket. Prints mismatches and exits
-  non-zero if there are any.
+- `usage-meter verify-rollup [--tenant ID] [--from TIME --to TIME]`: in one
+  statement, a `FULL OUTER JOIN` of raw aggregates from `events` against
+  `usage_hourly` plus `rollup_pending`, per tenant, meter and UTC hour,
+  compared with `IS DISTINCT FROM` on sum, count, min and max. One statement
+  means one snapshot, so it is exact while ingest and folds keep running.
+  `--from`/`--to` must be timezone-aware and on a whole UTC hour (otherwise
+  exit 2), because they filter `occurred_at` on one side and `bucket` on the
+  other. Prints up to 1000 mismatches on stdout, a summary on stderr, and
+  exits 1 if there are any.
   This is our correctness check: tests and the load test both finish with it.
 
 ## 10. Seed (50M events)
@@ -665,16 +683,20 @@ usage-metric-saas/
     auth.py                           # key format, hashing, cache, FastAPI dependency
     schemas.py                        # request/response models
     migrate.py
-    cli.py                            # serve, migrate, create-tenant, create-key,
-                                      # revoke-key, seed, verify-rollup
+    partitions.py                     # ensure_event_partitions (migrate and worker)
+    admin.py                          # tenants and keys, as meter_owner
+    verify.py                         # verify-rollup statement
+    cli.py                            # serve, migrate, worker, create-tenant, create-key,
+                                      # revoke-key, verify-rollup, seed
     seed.py
-    api/    app.py  ingest.py  usage.py  health.py
-    store/  events.py  usage.py  rollup.py   # all SQL lives here, no ORM
-    worker/ main.py  fold.py  partitions.py
+    api/    app.py  errors.py  ingest.py  usage.py  health.py
+    store/  events.py  usage.py  rollup.py   # SQL for the hot paths, no ORM
+    worker/ main.py                   # the fold loop
   tests/
-    conftest.py
-    test_health.py  test_migrate.py  test_privileges.py  test_auth.py  test_ingest.py  test_idempotency.py  test_concurrency.py
-    test_rollup.py  test_usage_query.py  test_tenant_isolation.py  test_partitions.py
+    conftest.py  helpers.py
+    test_health.py  test_migrate.py  test_privileges.py  test_events_schema.py
+    test_auth.py  test_auth_unit.py  test_cli.py  test_ingest.py  test_db_unavailable.py
+    test_rollup.py  test_usage_query.py  test_tenant_isolation.py
   scripts/loadtest.py
   docs/design.md  docs/benchmarks.md
 ```

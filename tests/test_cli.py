@@ -2,28 +2,13 @@
 
 import asyncio
 import secrets
-from collections.abc import Iterator
 
 import httpx
 import pytest
 
-from tests.conftest import PgDatabase
 from tests.helpers import add_auth_test_routes
 from usage_meter.api.app import create_app
 from usage_meter.cli import main
-from usage_meter.config import get_settings
-
-
-@pytest.fixture
-def cli_env(migrated_db: PgDatabase, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Point Settings at the test database for both the CLI and the app."""
-    monkeypatch.setenv("OWNER_DATABASE_URL", migrated_db.owner_dsn)
-    monkeypatch.setenv("APP_DATABASE_URL", migrated_db.app_dsn)
-    monkeypatch.setenv("DB_POOL_MIN", "1")
-    monkeypatch.setenv("DB_POOL_MAX", "2")
-    get_settings.cache_clear()
-    yield
-    get_settings.cache_clear()
 
 
 def _status_and_body(key: str) -> tuple[int, dict[str, object]]:

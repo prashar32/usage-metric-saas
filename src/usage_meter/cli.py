@@ -9,8 +9,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import signal
 import sys
 from collections.abc import Awaitable, Callable, Sequence
+from datetime import UTC, datetime
 
 import asyncpg
 import uvicorn
@@ -20,6 +22,8 @@ from usage_meter.config import get_settings
 from usage_meter.db import connect_owner
 from usage_meter.log import configure_logging
 from usage_meter.migrate import MigrationError, migrate_database
+from usage_meter.verify import format_mismatch, verify_rollup
+from usage_meter.worker.main import run_worker
 
 log = logging.getLogger("usage_meter.cli")
 
@@ -55,6 +59,55 @@ def migrate() -> int:
         return 1
     log.info("migrate finished: %d migration(s) applied", len(applied))
     return 0
+
+
+def worker() -> int:
+    settings = get_settings()
+    configure_logging(settings.log_level)
+
+    async def run() -> None:
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(signum, stop.set)
+        log.info(
+            "worker starting: batch size %d, idle sleep %.2f s",
+            settings.worker_batch_size,
+            settings.worker_idle_sleep,
+        )
+        await run_worker(settings, stop)
+
+    asyncio.run(run())
+    return 0
+
+
+def verify(tenant_id: int | None, start: datetime | None, end: datetime | None) -> int:
+    result = _run_as_owner(
+        lambda conn: verify_rollup(conn, tenant_id=tenant_id, start=start, end=end)
+    )
+    for mismatch in result.mismatches:
+        print(format_mismatch(mismatch))
+    hidden = result.mismatch_count - len(result.mismatches)
+    print(
+        f"verify-rollup: checked {result.checked} buckets, "
+        f"{result.mismatch_count} mismatch(es)" + (f" ({hidden} not shown)" if hidden else ""),
+        file=sys.stderr,
+    )
+    return 0 if result.ok else 1
+
+
+def _hour(value: str) -> datetime:
+    """argparse type: a timezone-aware ISO 8601 time on a whole UTC hour."""
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"not an ISO 8601 time: {value!r}") from exc
+    if parsed.tzinfo is None:
+        raise argparse.ArgumentTypeError(f"needs a timezone offset, e.g. {value}Z")
+    utc = parsed.astimezone(UTC)
+    if utc.minute or utc.second or utc.microsecond:
+        raise argparse.ArgumentTypeError(f"must be on a whole UTC hour: {value!r}")
+    return utc
 
 
 def _run_as_owner[T](action: Callable[[asyncpg.Connection[asyncpg.Record]], Awaitable[T]]) -> T:
@@ -123,6 +176,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     p = commands.add_parser("revoke-key", help="revoke an API key")
     p.add_argument("key_id", metavar="KEY_ID", help="the 12-character id after um_")
 
+    commands.add_parser("worker", help="fold rollup deltas and keep event partitions in place")
+
+    p = commands.add_parser(
+        "verify-rollup",
+        help="compare the rollup with raw events; exit 1 on any mismatch",
+    )
+    p.add_argument("--tenant", type=int, metavar="ID", help="only this tenant")
+    p.add_argument("--from", dest="start", type=_hour, metavar="TIME", help="whole UTC hour")
+    p.add_argument("--to", dest="end", type=_hour, metavar="TIME", help="whole UTC hour")
+
     args = parser.parse_args(argv)
     try:
         if args.command == "serve":
@@ -135,6 +198,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return create_key(args.tenant, args.scopes)
         if args.command == "revoke-key":
             return revoke_key(args.key_id)
+        if args.command == "worker":
+            return worker()
+        if args.command == "verify-rollup":
+            return verify(args.tenant, args.start, args.end)
     except admin.AdminError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

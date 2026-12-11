@@ -5,7 +5,7 @@
 
 name: usage-meter
 
-# The application image, shared by migrate and api (and later the worker).
+# The application image, shared by migrate, api and worker.
 x-app-image: &app-image
   build: .
   image: usage-meter:dev
@@ -114,6 +114,24 @@ services:
       timeout: 3s
       retries: 5
       start_period: 10s
+    restart: unless-stopped
+
+  # Folds rollup deltas into usage_hourly and keeps event partitions in place.
+  # On SIGTERM (docker compose stop) it finishes the current fold and exits.
+  worker:
+    <<: *app-image
+    command: ["usage-meter", "worker"]
+    environment:
+      OWNER_DATABASE_URL: postgresql://meter_owner:${METER_OWNER_PASSWORD:-meter_owner_dev}@db:5432/usage_meter
+      ACCEPT_WINDOW_DAYS: ${ACCEPT_WINDOW_DAYS:-35}
+      WORKER_BATCH_SIZE: ${WORKER_BATCH_SIZE:-5000}
+      WORKER_IDLE_SLEEP: ${WORKER_IDLE_SLEEP:-0.5}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
 
 volumes:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
@@ -16,6 +16,42 @@ from usage_meter.schemas import AcceptanceWindow, IngestRequest, IngestResult
 from usage_meter.store.events import insert_events
 
 MAX_BODY_BYTES = 1024 * 1024
+
+
+def _inline_defs(schema: dict[str, Any]) -> dict[str, Any]:
+    """Inline pydantic's local $defs, so the schema stands alone inside openapi_extra.
+
+    A "#/$defs/..." ref would otherwise resolve against the OpenAPI document root.
+    """
+    defs = schema.pop("$defs", {})
+
+    def resolve(node: Any, seen: frozenset[str]) -> Any:
+        if isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/$defs/"):
+                name = ref.removeprefix("#/$defs/")
+                if name in seen:
+                    raise ValueError(f"recursive schema {name} cannot be inlined")
+                return resolve(defs[name], seen | {name})
+            return {key: resolve(value, seen) for key, value in node.items()}
+        if isinstance(node, list):
+            return [resolve(item, seen) for item in node]
+        return node
+
+    resolved: dict[str, Any] = resolve(schema, frozenset())
+    return resolved
+
+
+# The endpoint reads the raw body itself (to enforce the size limit while
+# reading), so FastAPI cannot infer the request schema; it is declared here.
+_REQUEST_BODY_DOC = {
+    "requestBody": {
+        "required": True,
+        "content": {
+            "application/json": {"schema": _inline_defs(IngestRequest.model_json_schema())}
+        },
+    }
+}
 
 router = APIRouter(prefix="/v1", tags=["ingest"])
 
@@ -51,6 +87,7 @@ async def read_body_limited(request: Request, limit: int = MAX_BODY_BYTES) -> by
 
 @router.post(
     "/events",
+    openapi_extra=_REQUEST_BODY_DOC,
     responses={
         401: {"description": "Missing or invalid API key"},
         403: {"description": "API key lacks the ingest scope"},

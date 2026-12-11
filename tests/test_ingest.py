@@ -329,3 +329,13 @@ async def test_parallel_overlapping_batches_have_no_deadlocks_and_exact_counts(
     assert accepted == len(distinct)
     assert accepted + duplicates == 12 * 500
     assert len(await _stored(owner_conn, tenant_id)) == len(distinct)
+
+
+def test_openapi_documents_the_request_body() -> None:
+    from usage_meter.api.app import create_app
+
+    operation = create_app().openapi()["paths"]["/v1/events"]["post"]
+    schema = operation["requestBody"]["content"]["application/json"]["schema"]
+    event_props = schema["properties"]["events"]["items"]["properties"]
+    assert {"event_id", "meter", "occurred_at", "value", "properties"} <= set(event_props)
+    assert "$ref" not in str(schema)  # self-contained: nothing points at missing $defs
