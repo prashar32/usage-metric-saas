@@ -257,7 +257,7 @@ Median run (s4-mixed-w8-r8-run1), per read shape:
 - **Reads:** throughput stops rising at 32 readers, at about 665 requests/s
   in total.
 
-#### Scenario 4, run 3: a rollup stall
+#### Scenario 4, run 3: a rollup stall (found here, fixed in a follow-up below)
 
 Run 3 reached a rollup lag of 50.4 s and a queue depth of 196,419, and it
 had the lowest throughput of the three runs. It recovered without
@@ -625,6 +625,87 @@ Execution Time: 44.481 ms
 
 </details>
 
+## Follow-up: rollup queue stall fixed
+
+Found in scenario 4 run 3 above, explained there, fixed by setting
+`autovacuum_naptime=1s` in `docker-compose.yml`. Run on 2026-12-11 (UTC), on
+the dataset as the load tests left it (116M to 133M events).
+
+### Before and after
+
+Every run is the scenario 4 mix (8 writers, 8 readers, batch 100, 60 s after
+a 10 s warmup). `--fold-stats` resets pg_stat_statements at the start of the
+measured window and reports the fold's timings for that window.
+"Max dead tuples" is `n_dead_tup` of `rollup_pending`, sampled every second.
+
+| Set | naptime | Run | Accepted events/s | Max fold ms | Max lag s | Max depth | Max dead tuples |
+|---|---|---|---:|---:|---:|---:|---:|
+| Original scenario 4 | 60 s | 1 | 45,783 | 36,421 for all 3 runs together | 1.0 | 3,175 | not sampled |
+| | 60 s | 2 | 47,637 | | 0.6 | 3,479 | not sampled |
+| | 60 s | 3 | 36,370 | | **50.4** | **196,419** | 264,875 (right after the run) |
+| Controlled A/B | 60 s | warm-up | 47,737 | **8,388** | **11.1** | **52,658** | 353,234 |
+| | 60 s | 1 | 45,360 | 34.8 | 0.8 | 3,092 | 667,312 |
+| | 60 s | 2 | 46,025 | 42.9 | 0.6 | 3,176 | 292,871 |
+| | 60 s | 3 | 47,403 | 45.6 | 0.6 | 3,011 | 291,020 |
+| | 1 s | warm-up | 44,553 | 38.1 | 1.0 | 2,449 | 46,117 |
+| | 1 s | 1 | 52,158 | 41.1 | 1.0 | 2,611 | 27,993 |
+| | 1 s | 2 | 42,138 | 38.8 | 1.2 | 2,309 | 33,242 |
+| | 1 s | 3 | 46,005 | 27.4 | 1.0 | 2,678 | 34,156 |
+| First after-fix set (cold start) | 1 s | 1 | 30,383 | 375.2 | 7.7 | 2,867 | 51,385 |
+| | 1 s | 2 | 42,385 | 52.8 | 1.0 | 3,331 | 45,453 |
+| | 1 s | 3 | 28,397 | 44.8 | 0.6 | 3,059 | 32,814 |
+
+The "Max fold ms" for the original runs comes from pg_stat_statements over
+all three runs, so it can't be split by run.
+
+- **The stall reproduced at 60 s:** in the controlled A/B, the 60 s warm-up
+  run stalled (an 8.4 s fold, 11.1 s lag, a 52.7k queue). At 60 s, dead
+  tuples in the queue reach 290k-670k between autovacuum visits.
+- **At 1 s it did not reproduce:** dead tuples stay at 28k-51k and the fold
+  never took longer than 375 ms, in 7 runs.
+- **The fix costs no throughput:** in the controlled A/B, the median is
+  46,025 events/s at 60 s and 46,005 events/s at 1 s. Each A/B phase started with a Postgres
+  restart and a discarded warm-up run, on the same data.
+- **About the first after-fix set:** it ran right after a restart, with a
+  cold cache (19% of waits were `IO:DataFileRead`). Its 7.7 s max lag in run
+  1 was not the fold, which took at most 375 ms. The lag is measured from
+  `created_at`, which is set at the start of the ingest transaction, and one
+  ingest request took 4.9 s in that run.
+- **Throughput varies by up to about 20% between identical runs on this
+  laptop** (28k to 52k events/s for the same configuration). Smaller
+  differences are noise.
+
+### Read ceiling with more API processes
+
+Reads only, 64 readers, same day and data. The only difference is
+`API_WORKERS` (each worker has a pool of 10).
+
+| API workers | Read req/s | `big_12m_day` p50 / p99 ms | Other shapes p50 ms | CPU % db / api | Active DB backends |
+|---:|---:|---|---|---|---:|
+| 4 | 649 | 167.1 / 610.0 | 55-62 | 882 / 314 | 6.5 |
+| 8 | 736 | 178.9 / 400.7 | 38-46 | 796 / 368 | 7.7 |
+
+Twice the API processes gave 13% more reads. With 8 workers the API used 368%
+of a possible 800%, and the database 796% of 1,800%: neither is pegged. The
+earlier conclusion that reads are limited by the API was only partly right.
+See Finding 2.
+
+```sh
+# naptime A/B: a temporary copy of docker-compose.yml with --autovacuum_naptime=60s
+sed 's/--autovacuum_naptime=1s/--autovacuum_naptime=60s/' docker-compose.yml > /tmp/compose-nap60.yml
+docker compose -f /tmp/compose-nap60.yml --project-directory . up -d --wait db
+for label in warm ab-nap60-run1 ab-nap60-run2 ab-nap60-run3; do
+  uv run python scripts/loadtest.py --writers 8 --readers 8 --batch-size 100 --duration 60 \
+    --warmup 10 --processes 8 --fold-stats --label $label --out bench-results
+done
+docker compose up -d --wait db   # back to naptime=1s; repeat the loop with ab-nap1-*
+# API workers
+API_WORKERS=8 docker compose up -d --wait api
+uv run python scripts/loadtest.py --writers 0 --readers 64 --duration 60 --warmup 10 \
+  --processes 8 --label api8-reads-r64 --out bench-results
+docker compose up -d --wait api
+```
+
 ## Findings
 
 1. **Ingest saturates first on commit WAL flushing, with the API close
@@ -642,16 +723,23 @@ Execution Time: 44.481 ms
      processes can use.
    - **Caveat:** commit flushes go through Docker Desktop's VM disk.
      Absolute numbers on a server with a real disk will differ.
-2. **Reads saturate in the API, not the database.**
-   - **Ceiling:** about 665 requests/s for the four-shape mix, at 32
-     readers.
-   - **The database had room:** from 32 to 64 readers, active backends stayed
-     at 4.5-4.8 (of 40 pooled connections), and DB CPU was 650-700% of the
-     VM's 1,800%.
-   - **The API did not:** it ran at 303-321%, near its 4-process ceiling.
-     Requests queue in uvicorn.
-   - **The likely cause is serialization:** the 12-month shape returns
-     1,380 rows (166 KB of JSON), built as Pydantic objects per row.
+2. **Reads saturate at 650-740 requests/s, and more API processes barely
+   help.**
+   - **Ceiling:** about 665 requests/s for the four-shape mix with 4 API
+     processes, reached at 32 readers.
+   - **The API looked like the limit at first:** with 4 workers it ran at
+     303-321% of 400%, while active database backends stayed flat at 4.5-4.8.
+   - **Doubling the workers gave only 13% more** (649 to 736 requests/s), and
+     neither container was pegged: API 368% of 800%, database 796% of 1,800%
+     (see the follow-up above).
+   - **The better explanation is total CPU on the machine.** The database
+     spends about 29 ms of CPU per 12-month read, which is about 5 cores at
+     these rates. On top of that come the API's serialization (1,380 rows,
+     166 KB of JSON per 12-month read), Docker Desktop's networking, and the
+     load generator. This laptop has 6 performance and 12 efficiency cores.
+     That is an inference: per-core utilization was not sampled.
+   - **What would raise the read ceiling:** reducing the database cost of
+     long reads, for example with a daily rollup.
 3. **The 4 round trips per request do not matter yet.**
    - **Database time:** `BEGIN` + `set_config` + `COMMIT` take 0.007 ms
      together.
@@ -672,12 +760,14 @@ Execution Time: 44.481 ms
      It is 70% of database time in the mixed runs.
    - **What would help:** a daily rollup, or computing the day buckets
      without a per-row `date_trunc`. Not built.
-5. **The rollup worker keeps up, except when autovacuum falls behind on
-   `rollup_pending`.**
+5. **The rollup worker keeps up once autovacuum visits often enough.**
    - **Normally:** max lag stayed at or under 1.3 s at every load, including
      121k and 216k events/s, with depth under 10k.
-   - **The exception:** one run stalled for about 50 s. That fits dead
-     tuples piling up in the queue between autovacuum visits (see "Scenario
-     4, run 3" above).
-   - **Possible fixes (not built):** a lower `autovacuum_naptime`, or the
-     worker running `VACUUM rollup_pending` itself every N folds.
+   - **Found:** with the default `autovacuum_naptime` (60 s), dead tuples in
+     `rollup_pending` reached 290k-670k between autovacuum visits. That
+     caused stalls of up to 50 s, with folds of up to 36 s.
+   - **Fixed:** `autovacuum_naptime=1s` keeps dead tuples at 28k-51k and the
+     fold under 375 ms, at no measurable throughput cost (see the follow-up
+     above).
+   - **Still true:** the queue depends on vacuum keeping up. The structural
+     fix is a rotating or partitioned queue cleared with `TRUNCATE`.

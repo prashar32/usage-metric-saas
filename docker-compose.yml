@@ -50,6 +50,13 @@ services:
       - --shared_preload_libraries=pg_stat_statements
       # Room for every distinct statement the app and tools run.
       - --pg_stat_statements.max=10000
+      # Check every second whether tables need vacuuming (default 60 s).
+      # rollup_pending churns ~5k rows/s under load; at 60 s, ~300k dead rows
+      # pile up between visits and the fold's ORDER BY id scan walks their
+      # index entries (a 36 s fold and 50 s of lag in docs/benchmarks.md).
+      # Per-table thresholds cannot help while the launcher only looks once
+      # a minute. Idle tables cost nothing: they are skipped.
+      - --autovacuum_naptime=1s
     # Parallel queries allocate dynamic shared memory in /dev/shm.
     # Docker's 64 MB default fails on large aggregates such as the seed's
     # rollup build.

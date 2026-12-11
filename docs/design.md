@@ -157,6 +157,14 @@ ALTER TABLE rollup_pending SET (
 The table is append-only from the API's side. It has no unique key, so
 concurrent ingests never contend on it.
 
+The per-table settings above only take effect when autovacuum looks at the
+database, which by default is once every `autovacuum_naptime` (60 s). Under
+load the queue churns about 5k rows/s, so dead rows piled up between visits
+and slowed the fold's `ORDER BY id` scan (a 36 s fold and a 50 s stall in
+docs/benchmarks.md). The compose stack therefore runs with
+`autovacuum_naptime=1s`. A queue that does not depend on vacuum (rotating or
+partitioned tables cleared with `TRUNCATE`) is future work.
+
 ### usage_hourly (rollup)
 
 ```sql

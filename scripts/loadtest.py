@@ -348,12 +348,32 @@ class DockerStats:
         self._proc.wait(timeout=5)
 
 
-async def _sample_db(dsn: str, until: float) -> list[dict[str, Any]]:
+_FOLD_STATS = """
+SELECT coalesce(sum(calls), 0) AS calls,
+       coalesce(sum(total_exec_time) / nullif(sum(calls), 0), 0) AS mean_ms,
+       coalesce(max(max_exec_time), 0) AS max_ms
+FROM pg_stat_statements
+WHERE toplevel AND query LIKE 'WITH batch AS%'
+"""
+
+
+async def _sample_db(
+    dsn: str, until: float, fold_stats_from: float | None
+) -> tuple[list[dict[str, Any]], dict[str, float] | None]:
+    """Per-second samples; with fold_stats_from, also the fold's timing from then on.
+
+    Fold timing resets pg_stat_statements when the measured window starts
+    (needs a superuser DSN), so it covers exactly that window.
+    """
     samples = []
+    fold: dict[str, float] | None = None
     conn = await asyncpg.connect(dsn)
     try:
         while time.time() < until:
             tick = time.time()
+            if fold_stats_from is not None and fold is None and tick >= fold_stats_from:
+                await conn.execute("SELECT pg_stat_statements_reset()")
+                fold = {}
             queue = await conn.fetchrow(
                 "SELECT count(*) AS depth,"
                 " coalesce(extract(epoch FROM now() - min(created_at)), 0)::float8 AS lag"
@@ -367,18 +387,29 @@ async def _sample_db(dsn: str, until: float) -> list[dict[str, Any]]:
                 "   AND backend_type = 'client backend' AND pid <> pg_backend_pid()"
                 " GROUP BY 1"
             )
+            dead = await conn.fetchval(
+                "SELECT n_dead_tup FROM pg_stat_user_tables WHERE relname = 'rollup_pending'"
+            )
             samples.append(
                 {
                     "t": tick,
                     "depth": queue["depth"],
                     "lag": queue["lag"],
+                    "dead": dead or 0,
                     "waits": {r["wait"]: r["n"] for r in waits},
                 }
             )
             await asyncio.sleep(max(0.0, 1.0 - (time.time() - tick)))
+        if fold is not None:
+            row = await conn.fetchrow(_FOLD_STATS)
+            fold = {
+                "calls": int(row["calls"]),
+                "mean_ms": float(row["mean_ms"]),
+                "max_ms": float(row["max_ms"]),
+            }
     finally:
         await conn.close()
-    return samples
+    return samples, fold
 
 
 async def wait_for_drain(dsn: str, limit_s: float) -> float:
@@ -423,6 +454,7 @@ def summarize(
     docker_samples: list[tuple[float, str, float]],
     measure_start: float,
     measure_end: float,
+    fold: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     latencies: dict[str, list[float]] = defaultdict(list)
     errors: dict[str, Counter[str]] = defaultdict(Counter)
@@ -472,6 +504,8 @@ def summarize(
             "max_depth": max((s["depth"] for s in in_window), default=0),
             "max_lag_s": max((s["lag"] for s in in_window), default=0.0),
             "end_depth": in_window[-1]["depth"] if in_window else 0,
+            "max_dead_tuples": max((s["dead"] for s in in_window), default=0),
+            "fold": fold,
         },
         "cpu": cpu,
         "loadgen_cpu_percent": [round(p["cpu_percent"], 1) for p in processes],
@@ -509,7 +543,14 @@ def print_summary(s: dict[str, Any]) -> None:
     ro = s["rollup"]
     print(
         f"rollup: max depth {ro['max_depth']:,}, max lag {ro['max_lag_s']:.1f} s, "
-        f"depth at end {ro['end_depth']:,}"
+        f"depth at end {ro['end_depth']:,}, rollup_pending dead tuples max "
+        f"{ro['max_dead_tuples']:,}"
+        + (
+            f"; fold calls {ro['fold']['calls']:,}, mean {ro['fold']['mean_ms']:.1f} ms, "
+            f"max {ro['fold']['max_ms']:.1f} ms"
+            if ro["fold"]
+            else ""
+        )
     )
     print(
         "cpu %: "
@@ -553,6 +594,11 @@ def main() -> None:
         default=300,
         help="wait for rollup_pending to empty before starting (0: do not wait)",
     )
+    parser.add_argument(
+        "--fold-stats",
+        action="store_true",
+        help="reset pg_stat_statements at the window start and report fold timing (superuser)",
+    )
     parser.add_argument("--label", default="run")
     parser.add_argument("--out", type=Path, help="directory for the JSON summary")
     args = parser.parse_args()
@@ -592,14 +638,16 @@ def main() -> None:
         workers.append(worker)
 
     docker = DockerStats()
-    db_samples = asyncio.run(_sample_db(args.pg_dsn, measure_end + 1))
+    db_samples, fold = asyncio.run(
+        _sample_db(args.pg_dsn, measure_end + 1, measure_start if args.fold_stats else None)
+    )
     outputs = [results.get(timeout=cfg.timeout + 60) for _ in workers]
     for worker in workers:
         worker.join()
     docker.stop()
 
     summary = summarize(
-        cfg, args.label, outputs, db_samples, docker.samples, measure_start, measure_end
+        cfg, args.label, outputs, db_samples, docker.samples, measure_start, measure_end, fold
     )
     print_summary(summary)
     if args.out:

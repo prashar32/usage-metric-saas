@@ -113,6 +113,30 @@ def mixed_tables(runs: list[dict[str, Any]]) -> None:
         )
 
 
+def followup_table(runs: list[dict[str, Any]]) -> None:
+    print(
+        "| Run | Writers / readers | Accepted events/s | Read req/s | Ingest p99 ms | "
+        "Max lag s | Max depth | Max dead tuples | Fold calls / mean / max ms | "
+        "CPU % db / api |"
+    )
+    print("|---|---|---:|---:|---:|---:|---:|---:|---|---|")
+    for r in sorted(runs, key=lambda r: r["label"]):
+        c, ro = r["config"], r["rollup"]
+        fold = ro.get("fold")
+        fold_cell = (
+            f"{fold['calls']:,} / {fold['mean_ms']:.1f} / {fold['max_ms']:.1f}" if fold else "-"
+        )
+        reads = sum(x["rps"] for x in r["reads"].values())
+        p99 = ms(r["ingest"]["p99"]) if c["writers"] else "-"
+        print(
+            f"| {r['label']} | {c['writers']} / {c['readers']} | "
+            f"{r['ingest']['accepted_per_s']:,.0f} | {reads:,.0f} | {p99} | "
+            f"{ro['max_lag_s']:.1f} | {ro['max_depth']:,} | "
+            f"{ro.get('max_dead_tuples', 0):,} | {fold_cell} | "
+            f"{r['cpu']['db']['mean']:.0f} / {r['cpu']['api']['mean']:.0f} |"
+        )
+
+
 def main() -> None:
     runs = load(Path(sys.argv[1] if len(sys.argv) > 1 else "bench-results"))
     groups = {p: [r for r in runs if r["label"].startswith(p)] for p in ("s1", "s2", "s3", "s4")}
@@ -122,6 +146,10 @@ def main() -> None:
     read_table(groups["s3"])
     print("\n### Scenario 4: mixed\n")
     mixed_tables(groups["s4"])
+    others = [r for r in runs if not any(r["label"].startswith(p) for p in groups)]
+    if others:
+        print("\n### Follow-up runs\n")
+        followup_table(others)
 
 
 if __name__ == "__main__":
