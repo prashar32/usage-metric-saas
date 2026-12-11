@@ -9,9 +9,11 @@ import math
 import time
 from collections.abc import Callable
 
+import asyncpg
+
 from usage_meter.config import Settings
 from usage_meter.db import DbConn, connect_owner
-from usage_meter.partitions import ensure_event_partitions
+from usage_meter.partitions import LOCK_TIMEOUT, ensure_event_partitions
 from usage_meter.store.rollup import fold_once, queue_stats
 
 log = logging.getLogger(__name__)
@@ -31,19 +33,21 @@ async def run_worker(
 
     A full batch means more is waiting, so the next fold starts immediately;
     otherwise the worker sleeps WORKER_IDLE_SLEEP (or until stopped). Partitions
-    are ensured at startup and then hourly, over the same range as migrate.
-    Database errors propagate: the process exits and its supervisor restarts it.
+    are ensured at startup and then hourly, over the same range as migrate; an
+    attempt that cannot get its lock within LOCK_TIMEOUT is logged and retried
+    at the next hourly check, and folding continues. Other database errors
+    propagate: the process exits and its supervisor restarts it.
     """
     conn = await connect_owner(settings)
     try:
-        await _ensure_partitions(conn, settings)
+        await ensure_partitions_step(conn, settings)
         next_partition_check = clock() + PARTITION_CHECK_SECONDS
         last_idle_log = -math.inf
         folded_since_log = 0
 
         while not stop.is_set():
             if clock() >= next_partition_check:
-                await _ensure_partitions(conn, settings)
+                await ensure_partitions_step(conn, settings)
                 next_partition_check = clock() + PARTITION_CHECK_SECONDS
 
             result = await fold_once(conn, settings.worker_batch_size)
@@ -68,10 +72,26 @@ async def run_worker(
         await conn.close()
 
 
-async def _ensure_partitions(conn: DbConn, settings: Settings) -> None:
-    created = await ensure_event_partitions(conn, settings.accept_window_days)
+async def ensure_partitions_step(conn: DbConn, settings: Settings) -> bool:
+    """One partition upkeep attempt. Returns False if it could not get the lock.
+
+    Never raises for a lock timeout: partition upkeep must not stop the fold.
+    Partitions are kept 3 months ahead, so waiting until the next hourly check
+    is harmless.
+    """
+    try:
+        created = await ensure_event_partitions(conn, settings.accept_window_days)
+    except asyncpg.LockNotAvailableError as exc:
+        log.warning(
+            "partition upkeep skipped: could not lock events within %s (%s); "
+            "retrying at the next hourly check",
+            LOCK_TIMEOUT,
+            exc,
+        )
+        return False
     log.info(
         "event partitions ensured for a %d-day window: %d created",
         settings.accept_window_days,
         created,
     )
+    return True

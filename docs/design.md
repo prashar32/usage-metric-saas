@@ -357,11 +357,19 @@ The worker (`usage-meter worker`, the `worker` compose service, as
   `now() - ACCEPT_WINDOW_DAYS` to 3 months ahead, at startup and then hourly
   (section 8). Concurrent workers are safe: `ensure_events_partition` takes
   its own advisory lock on the create path.
+- Never lets partition upkeep block ingest or stop the fold. Creating a
+  partition needs an exclusive lock on `events`, which waits behind any open
+  transaction on `events`, and every new ingest and read queues behind that
+  wait. So each upkeep attempt runs with `lock_timeout = 2s`. On
+  `LockNotAvailableError` the worker logs a warning, keeps folding and tries
+  again at the next hourly check. Partitions are kept 3 months ahead, so a
+  skipped hour is harmless. The worst case for ingest is a 2 s stall while
+  an attempt waits.
 - Logs rollup lag (`now() - min(created_at)` in `rollup_pending`), the queue
   depth and the deltas folded since the last report on idle ticks, at most
   every 10 s so an idle worker does not log twice a second.
 - On SIGTERM or SIGINT, finishes the fold in progress and exits 0.
-- Does not reconnect: a database error ends the process, and the supervisor
+- Does not reconnect: any other database error ends the process, and the supervisor
   (compose `restart: unless-stopped`) starts a new one. Nothing is lost,
   because a fold that did not commit leaves its deltas pending.
 
@@ -523,6 +531,13 @@ it needs. The API container gets no owner or superuser credentials.
     month takes no lock on `events`. Only the create path takes a
     transaction-level advisory lock and checks again, so concurrent callers
     cannot race to create the same partition.
+  - Creating a partition takes an ACCESS EXCLUSIVE lock on `events`.
+    `partitions.ensure_event_partitions` (used by migrate and the worker)
+    therefore runs each call in its own transaction with
+    `SET LOCAL lock_timeout = '2s'`. If a missing month cannot get the lock
+    in time, the call raises `LockNotAvailableError` and creates nothing.
+    The worker retries at its next hourly check (section 5); migrate fails
+    loudly, and you rerun it.
 - Required range: every month from the month of `now() - ACCEPT_WINDOW_DAYS`
   through 3 months after the current month. Starting at the current month
   would not be enough: on a fresh install, valid late events from last month
