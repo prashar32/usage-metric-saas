@@ -80,19 +80,28 @@ CREATE TABLE api_keys (
 );
 ```
 
-`meter_app` has no privileges on `api_keys`. It authenticates through a
-`SECURITY DEFINER` function that returns only the matching non-revoked row:
+`meter_app` has no privileges on `tenants` or `api_keys`. It authenticates
+through a `SECURITY DEFINER` function, owned by `meter_owner`, that returns
+only the matching non-revoked row:
 
 ```sql
 CREATE FUNCTION auth_lookup_key(p_key_id text)
 RETURNS TABLE (tenant_id bigint, secret_hash bytea, scopes text[])
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp     -- pinned; pg_temp last
 AS $$
-    SELECT tenant_id, secret_hash, scopes
-    FROM api_keys
-    WHERE id = p_key_id AND revoked_at IS NULL
+    SELECT k.tenant_id, k.secret_hash, k.scopes
+    FROM public.api_keys AS k             -- schema-qualified
+    WHERE k.id = p_key_id AND k.revoked_at IS NULL
 $$;
+
+REVOKE EXECUTE ON FUNCTION auth_lookup_key(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION auth_lookup_key(text) TO meter_app;
 ```
+
+The pinned `search_path`, with `pg_temp` last, stops a caller from shadowing
+the table or an operator with its own objects. New functions are executable
+by `PUBLIC` by default, hence the explicit `REVOKE`.
 
 ### events (raw, partitioned)
 
@@ -396,7 +405,16 @@ Roles
 | `meter_app`   | api                           | `INSERT, SELECT` on `events` and `rollup_pending`, `SELECT` on `usage_hourly`, `EXECUTE` on `auth_lookup_key`. No `DELETE` or `UPDATE` anywhere. `statement_timeout = 5s`. |
 
 In docker compose, `docker/initdb/01-roles.sql` creates both roles on first
-start. Other deployments run the same SQL once by hand.
+start and makes `meter_owner` the database owner. Other deployments run the
+same SQL once by hand. Database and schema privileges are set by migration
+0001, not by the init script, so every database gets them, including test
+databases: `PUBLIC` loses `CONNECT` on the database and `USAGE` on the
+`public` schema, and `meter_app` gets exactly those two back.
+
+Settings hold two separate DSNs: `APP_DATABASE_URL` (`meter_app`, used by the
+API only) and `OWNER_DATABASE_URL` (`meter_owner`, used by `migrate` and the
+other owner commands). In docker compose each service receives only the DSN
+it needs. The API container gets no owner or superuser credentials.
 
 ## 8. Partitions and retention
 
@@ -426,9 +444,22 @@ service must either wait that long or handle adjustments.
 
 ## 9. Operational commands
 
-- `usage-meter migrate`: applies numbered SQL files from `migrations/` in
-  order, records them in `schema_migrations`, and runs each file in a
-  transaction.
+- `usage-meter migrate`: applies the numbered SQL files shipped in the
+  package (`src/usage_meter/migrations/NNNN_description.sql`, loaded with
+  `importlib.resources`, so they are in the installed image), as `meter_owner`.
+  In docker compose it is the one-shot `migrate` service. The `api` service
+  starts only after it completes successfully.
+  - `schema_migrations(version, filename, checksum, applied_at)`. The checksum
+    is the SHA-256 of the file bytes.
+  - Each file runs in its own transaction together with its
+    `schema_migrations` row. A failing file leaves nothing behind.
+  - A session-level `pg_advisory_lock` is held for the whole run, so
+    concurrent runs apply each file exactly once.
+  - Fails loudly, and applies nothing, if an applied file's checksum has
+    changed, an applied file is missing from the build, a pending file is
+    older than the newest applied one, or the connected role is not the
+    database owner. Applied migrations are never edited; fixes go in a new
+    file.
 - `usage-meter verify-rollup [--tenant] [--from --to]`: in one statement,
   compares the raw aggregates from `events` with `usage_hourly` plus
   `rollup_pending`, per tenant, meter and bucket. Prints mismatches and exits
@@ -464,8 +495,18 @@ assumed up front.
 
 ## 11. Testing
 
-Tests run against a real Postgres (the compose `db` service, or one started
-by the test fixtures), never mocks. Priority is correctness:
+Tests run against a real Postgres, never mocks. The fixtures connect as the
+`postgres` superuser to the compose `db` server (`TEST_ADMIN_DATABASE_URL`),
+create a throwaway database owned by `meter_owner`, run the migrations there
+as `meter_owner`, and drop the database at the end. The dev database is never
+touched. If the server is not reachable, the database tests are skipped with
+a message saying how to start it. Priority is correctness:
+
+- Migrations: a second run applies nothing. A changed checksum fails.
+  Concurrent runs apply each file once. A run as a non-owner is refused.
+- Privileges: `meter_app` gets permission denied on `tenants` and `api_keys`
+  but can call `auth_lookup_key`. A revoked key returns no row. Other roles
+  cannot execute the function.
 
 - Idempotency: retrying a batch accepts 0 rows and adds 0 to the rollup.
   Duplicates inside one batch count once.
@@ -555,13 +596,13 @@ report what we actually measure, including results that miss the target.
 usage-metric-saas/
   README.md  LICENSE  pyproject.toml  uv.lock  .python-version  .env.example
   Dockerfile  .dockerignore  docker-compose.yml
-  docker/initdb/01-roles.sql
-  migrations/
-    0001_tenants_api_keys.sql
-    0002_events.sql                   # partitioned table, partition functions,
-                                      # initial partitions, RLS
-    0003_rollups.sql                  # rollup_pending, usage_hourly, RLS
+  docker/initdb/01-roles.sql          # roles + database owner, first start only
   src/usage_meter/
+    migrations/                       # package data: ships inside the installed image
+      0001_tenants_api_keys.sql       # privileges, tenants, api_keys, auth_lookup_key
+      0002_events.sql                 # partitioned table, partition functions,
+                                      # initial partitions, RLS
+      0003_rollups.sql                # rollup_pending, usage_hourly, RLS
     config.py                         # pydantic-settings
     log.py                            # logging setup, per process
     db.py                             # pools, tenant_txn() sets app.tenant_id
@@ -576,7 +617,7 @@ usage-metric-saas/
     worker/ main.py  fold.py  partitions.py
   tests/
     conftest.py
-    test_health.py  test_auth.py  test_ingest.py  test_idempotency.py  test_concurrency.py
+    test_health.py  test_migrate.py  test_privileges.py  test_auth.py  test_ingest.py  test_idempotency.py  test_concurrency.py
     test_rollup.py  test_usage_query.py  test_tenant_isolation.py  test_partitions.py
   scripts/loadtest.py
   docs/design.md  docs/benchmarks.md
@@ -589,7 +630,7 @@ usage-metric-saas/
 2. Dockerfile, docker compose (`db` and `api`), roles init script, config,
    `/healthz` and `/readyz`.
 3. Migration runner and `migrate` service, tenants and api_keys,
-   `auth_lookup_key`.
+   `auth_lookup_key`, owner DSN setting, real-Postgres test fixtures.
 4. API key auth, CLI for tenants and keys, tests.
 5. Partitioned events table with RLS, partition functions, initial
    partitions for the acceptance window, tests.

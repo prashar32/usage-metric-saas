@@ -5,6 +5,11 @@
 
 name: usage-meter
 
+# The application image, shared by migrate and api (and later the worker).
+x-app-image: &app-image
+  build: .
+  image: usage-meter:dev
+
 services:
   db:
     image: postgres:17.12
@@ -61,23 +66,39 @@ services:
       start_period: 20s
     restart: unless-stopped
 
-  api:
-    build: .
-    image: usage-meter:dev
-    env_file:
-      - path: .env
-        required: false
+  # One-shot: applies pending migrations as meter_owner, then exits.
+  migrate:
+    <<: *app-image
+    command: ["usage-meter", "migrate"]
     environment:
-      # Overrides any host-oriented URL from .env: inside compose the host is db.
+      OWNER_DATABASE_URL: postgresql://meter_owner:${METER_OWNER_PASSWORD:-meter_owner_dev}@db:5432/usage_meter
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    <<: *app-image
+    # Variables are listed one by one instead of using env_file: .env also
+    # holds the superuser and meter_owner passwords, which the API must not see.
+    # Defaults match config.py.
+    environment:
       APP_DATABASE_URL: postgresql://meter_app:${METER_APP_PASSWORD:-meter_app_dev}@db:5432/usage_meter
       # Listen on all interfaces inside the container; the published port is
       # still bound to 127.0.0.1 on the host.
       API_HOST: 0.0.0.0
+      API_WORKERS: ${API_WORKERS:-4}
+      DB_POOL_MIN: ${DB_POOL_MIN:-2}
+      DB_POOL_MAX: ${DB_POOL_MAX:-10}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
     ports:
       - "127.0.0.1:${API_HOST_PORT:-8000}:8000"
     depends_on:
       db:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     healthcheck:
       test:
         - CMD

@@ -7,8 +7,8 @@ hour, day, month or in total.
 Built with Python, FastAPI and PostgreSQL 15+. It is designed for 50M+ events
 with heavy concurrent reads and writes.
 
-> Status: early work in progress. The stack starts and serves health checks;
-> ingest and usage queries are not built yet.
+> Status: early work in progress. The stack starts, migrates the schema and
+> serves health checks; ingest and usage queries are not built yet.
 
 ## Design
 
@@ -38,7 +38,10 @@ This starts:
 
 - `db`: PostgreSQL 17 on `127.0.0.1:5432`, with settings sized for a laptop
   (see the comments in `docker-compose.yml`).
-- `api`: the HTTP API on `127.0.0.1:8000`.
+- `migrate`: one-shot. Applies pending schema migrations as `meter_owner`,
+  then exits.
+- `api`: the HTTP API on `127.0.0.1:8000`. Starts only after `migrate` has
+  finished successfully.
 
 Check that it is up:
 
@@ -56,6 +59,9 @@ On first start, `docker/initdb/01-roles.sql` creates two roles:
 `meter_owner` (owns the schema; used by migrations, the worker and the seed)
 and `meter_app` (used by the API; restricted, and subject to row-level
 security).
+
+Database and schema privileges (only these two roles may connect or use the
+`public` schema) are set by the first migration, not by the init script.
 
 The Postgres image runs initdb scripts **only when the data volume is empty**.
 Changing the role passwords in `.env` later has no effect on an existing
@@ -81,13 +87,21 @@ uv sync
 uv run ruff check .
 uv run ruff format --check .
 uv run mypy
+docker compose up -d db   # the database tests need it
 uv run pytest
 ```
+
+Database tests connect as the `postgres` superuser, create a throwaway
+database for the run, and drop it at the end. The dev database is never
+touched. If Postgres is not reachable, those tests are skipped with a message.
+Set `TEST_ADMIN_DATABASE_URL` if your superuser DSN differs from the default
+`postgresql://postgres:postgres_dev@localhost:5432/postgres`.
 
 To run the API on the host against the compose database:
 
 ```sh
 docker compose up -d db
+uv run usage-meter migrate
 uv run usage-meter serve
 ```
 

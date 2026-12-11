@@ -24,6 +24,11 @@ class Settings(BaseSettings):
     app_database_url: SecretStr = SecretStr(
         "postgresql://meter_app:meter_app_dev@localhost:5432/usage_meter"
     )
+    # DSN for meter_owner, the schema owner. Used by migrate and other commands
+    # that work across tenants; never by the API.
+    owner_database_url: SecretStr = SecretStr(
+        "postgresql://meter_owner:meter_owner_dev@localhost:5432/usage_meter"
+    )
     db_pool_min: int = Field(default=2, ge=0)
     db_pool_max: int = Field(default=10, ge=1)
     db_connect_timeout: float = Field(default=5.0, gt=0)
