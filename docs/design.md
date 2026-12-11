@@ -473,6 +473,10 @@ Isolation, in layers
      closed.
    - `meter_app` has privileges only on the partitioned parent, never on the
      partitions, so it cannot bypass the parent's policies.
+   - A tenant setting cannot leak to the next request on a pooled connection,
+     for two independent reasons: `tenant_txn` sets it transaction-local, and
+     asyncpg's pool runs `RESET ALL` when a connection is released.
+     `tests/test_tenant_isolation.py` checks each layer on its own.
 
 Roles
 
