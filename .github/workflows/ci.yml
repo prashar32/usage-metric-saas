@@ -1,0 +1,57 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17.12
+        env:
+          POSTGRES_DB: usage_meter
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres_dev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d usage_meter"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      # Dev defaults, the same as docker-compose.yml; this database is throwaway.
+      PGPASSWORD: postgres_dev
+      METER_OWNER_PASSWORD: meter_owner_dev
+      METER_APP_PASSWORD: meter_app_dev
+      # An unreachable database must fail the run, not skip the database tests.
+      TEST_REQUIRE_DB: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.14"
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Create roles (as docker/initdb does on first start)
+        run: >-
+          psql -h localhost -U postgres -d usage_meter -v ON_ERROR_STOP=1
+          -f docker/initdb/01-roles.sql
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Format
+        run: uv run ruff format --check .
+
+      - name: Types
+        run: uv run mypy
+
+      - name: Tests
+        run: uv run pytest

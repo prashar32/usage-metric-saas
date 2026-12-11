@@ -9,6 +9,7 @@ not reachable, every test that uses these fixtures is skipped with a message.
 
 Environment:
     TEST_ADMIN_DATABASE_URL  superuser DSN (default: postgres on localhost:5432)
+    TEST_REQUIRE_DB          if set, an unreachable database fails instead of skipping
     OWNER_DATABASE_URL, APP_DATABASE_URL  read through Settings, as in the app;
         only their credentials, host and port are used.
 """
@@ -102,10 +103,13 @@ def postgres_available() -> None:
     try:
         asyncio.run(probe())
     except Exception as exc:
-        pytest.skip(
+        message = (
             f"Postgres not reachable as {_where(ADMIN_DSN)} ({type(exc).__name__}: {exc}). "
             "Start it with `docker compose up -d db`, or set TEST_ADMIN_DATABASE_URL."
         )
+        if os.environ.get("TEST_REQUIRE_DB"):  # CI: a missing database is a failure
+            pytest.fail(message)
+        pytest.skip(message)
 
 
 @pytest.fixture(scope="session")
