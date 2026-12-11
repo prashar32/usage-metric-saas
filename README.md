@@ -53,6 +53,34 @@ curl http://127.0.0.1:8000/readyz    # database reachable (503 if not)
 No `.env` file is needed. To change passwords, ports, worker count or pool
 sizes, copy `.env.example` to `.env` and edit it.
 
+### Tenants and API keys
+
+The admin commands run as `meter_owner`. In compose, run them through the
+`migrate` service, which already has the owner connection settings:
+
+```sh
+docker compose run --rm migrate usage-meter create-tenant acme
+# -> prints the tenant id, e.g. 1
+
+docker compose run --rm migrate usage-meter create-key --tenant 1 --scopes ingest,read
+# -> prints the key once: um_<key_id>_<secret>. It cannot be shown again.
+
+docker compose run --rm migrate usage-meter revoke-key <key_id>
+```
+
+Results go to stdout and notes to stderr, so a key can be captured in a
+script. Use `-T` so stdout is not mixed with a terminal:
+
+```sh
+KEY=$(docker compose run --rm -T migrate usage-meter create-key --tenant 1 --scopes ingest)
+```
+
+Clients send the key as `Authorization: Bearer <key>`. A revoked key may
+still be accepted for up to 60 seconds, the API's key cache lifetime.
+
+On the host, the same commands run as `uv run usage-meter create-tenant acme`
+and so on, using `OWNER_DATABASE_URL`.
+
 ### Database roles and the initdb script
 
 On first start, `docker/initdb/01-roles.sql` creates two roles:

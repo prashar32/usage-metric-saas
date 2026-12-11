@@ -364,17 +364,32 @@ audit and verification.
 
 API keys
 
-- Format: `um_<key_id>_<secret>`. `key_id` is 12 random base32 characters
-  (no underscores). `secret` is 32 random bytes, base64url. Parsing splits on
-  the first two underscores.
-- Only `sha256(secret)` is stored. Keys are high-entropy random values, so a
-  slow password hash would add latency without adding safety. Compare with
+- Format: `um_<key_id>_<secret>`. `key_id` is 12 random lowercase base32
+  characters (`[a-z2-7]`, no underscores). `secret` is 32 random bytes,
+  base64url without padding: exactly 43 characters, which may include `_`.
+  Parsing splits on `_` with `maxsplit=2`. Anything that does not match this
+  exact shape is rejected before any database lookup.
+- Only `sha256` of the secret's 43-character text is stored. Keys are
+  high-entropy random values, so a slow password hash would add latency
+  without adding safety. Every request compares the hashes with
   `hmac.compare_digest`.
 - Sent as `Authorization: Bearer <key>`.
 - Scopes: `ingest` and `read`. A key may hold one or both.
-- In-process cache from key to `(tenant_id, scopes)` with a 60 s TTL. Failed
-  lookups are cached for 5 s. Revoking a key takes effect within 60 s.
-- CLI: `create-tenant`, `create-key --tenant --scopes`, `revoke-key`.
+- Each API process has a cache keyed by `key_id`. It holds the looked-up row
+  (`tenant_id`, `secret_hash`, `scopes`), or the fact that there is no row,
+  never a valid/invalid verdict, so a wrong secret never passes because of
+  the cache. Found rows live 60 s and unknown `key_id`s 5 s. It is an LRU
+  capped at 10,000 entries, so random keys cannot grow memory without bound.
+  Revoking a key takes effect within 60 s.
+- `require_scope("ingest" | "read")` is the FastAPI dependency. It returns a
+  `Principal(tenant_id, key_id, scopes)`. Every authentication failure
+  (missing header, other scheme, malformed, unknown, revoked, wrong secret)
+  gets the same `401 {"detail": "Invalid or missing API key"}` with
+  `WWW-Authenticate: Bearer`. A valid key without the scope gets 403.
+- CLI, as `meter_owner`: `create-tenant NAME` prints the id.
+  `create-key --tenant ID --scopes ingest,read` prints the full key once on
+  stdout; the note that it cannot be shown again goes to stderr.
+  `revoke-key KEY_ID`.
 
 Isolation, in layers
 

@@ -28,6 +28,7 @@ from importlib.resources.abc import Traversable
 import asyncpg
 
 from usage_meter.config import Settings
+from usage_meter.db import connect_owner
 
 log = logging.getLogger(__name__)
 
@@ -147,10 +148,7 @@ async def apply_migrations(
 
 async def migrate_database(settings: Settings) -> list[Migration]:
     """Connect with the owner DSN and apply pending migrations."""
-    conn = await asyncpg.connect(
-        settings.owner_database_url.get_secret_value(),
-        timeout=settings.db_connect_timeout,
-    )
+    conn = await connect_owner(settings)
     try:
         return await apply_migrations(conn)
     finally:

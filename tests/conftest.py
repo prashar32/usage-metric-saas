@@ -139,3 +139,11 @@ async def admin_conn(migrated_db: PgDatabase) -> AsyncIterator[asyncpg.Connectio
     conn = await asyncpg.connect(migrated_db.admin_dsn)
     yield conn
     await conn.close()
+
+
+@pytest.fixture
+async def app_pool(migrated_db: PgDatabase) -> AsyncIterator[asyncpg.Pool]:
+    """A small meter_app pool on the migrated test database, like the API's."""
+    pool = await asyncpg.create_pool(migrated_db.app_dsn, min_size=1, max_size=2)
+    yield pool
+    await pool.close()

@@ -9,6 +9,7 @@ from fastapi import FastAPI
 
 from usage_meter import __version__
 from usage_meter.api import health
+from usage_meter.auth import Authenticator, PoolKeyLookup
 from usage_meter.config import get_settings
 from usage_meter.db import create_app_pool
 from usage_meter.log import configure_logging
@@ -21,6 +22,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     configure_logging(settings.log_level)
     pool = await create_app_pool(settings)
     app.state.pool = pool
+    app.state.authenticator = Authenticator(PoolKeyLookup(pool))
     try:
         yield
     finally:

@@ -1,13 +1,23 @@
-"""Command line entry point: ``usage-meter <command>``."""
+"""Command line entry point: ``usage-meter <command>``.
+
+stdout carries only command results (ids, keys), so they can be captured in
+scripts. Logs, notes and errors go to stderr.
+"""
+
+from __future__ import annotations
 
 import argparse
 import asyncio
 import logging
-from collections.abc import Sequence
+import sys
+from collections.abc import Awaitable, Callable, Sequence
 
+import asyncpg
 import uvicorn
 
+from usage_meter import admin
 from usage_meter.config import get_settings
+from usage_meter.db import connect_owner
 from usage_meter.log import configure_logging
 from usage_meter.migrate import MigrationError, migrate_database
 
@@ -47,15 +57,85 @@ def migrate() -> int:
     return 0
 
 
+def _run_as_owner[T](action: Callable[[asyncpg.Connection[asyncpg.Record]], Awaitable[T]]) -> T:
+    """Run one admin action on a meter_owner connection."""
+    settings = get_settings()
+    configure_logging(settings.log_level)
+
+    async def run() -> T:
+        conn = await connect_owner(settings)
+        try:
+            return await action(conn)
+        finally:
+            await conn.close()
+
+    return asyncio.run(run())
+
+
+def create_tenant(name: str) -> int:
+    tenant_id = _run_as_owner(lambda conn: admin.create_tenant(conn, name))
+    print(tenant_id)
+    return 0
+
+
+def create_key(tenant_id: int, scopes: str) -> int:
+    scope_list = admin.parse_scopes(scopes)
+    token = _run_as_owner(lambda conn: admin.create_key(conn, tenant_id, scope_list))
+    print(token)
+    print(
+        f"API key for tenant {tenant_id} with scopes {','.join(scope_list)}. "
+        "Store it now: it cannot be shown again.",
+        file=sys.stderr,
+    )
+    return 0
+
+
+def revoke_key(key_id: str) -> int:
+    newly_revoked = _run_as_owner(lambda conn: admin.revoke_key(conn, key_id))
+    if newly_revoked:
+        print(
+            f"revoked {key_id}. Running API processes may accept it for up to 60 s "
+            "(their key cache TTL).",
+            file=sys.stderr,
+        )
+    else:
+        print(f"{key_id} was already revoked", file=sys.stderr)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="usage-meter", description="Usage metering service")
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
     commands.add_parser("serve", help="run the HTTP API under uvicorn")
     commands.add_parser("migrate", help="apply pending schema migrations as the owner role")
 
+    p = commands.add_parser("create-tenant", help="create a tenant and print its id")
+    p.add_argument("name", metavar="NAME")
+
+    p = commands.add_parser(
+        "create-key", help="create an API key for a tenant and print it (shown only once)"
+    )
+    p.add_argument("--tenant", type=int, required=True, metavar="ID", help="tenant id")
+    p.add_argument(
+        "--scopes", required=True, metavar="SCOPES", help="comma-separated: ingest, read"
+    )
+
+    p = commands.add_parser("revoke-key", help="revoke an API key")
+    p.add_argument("key_id", metavar="KEY_ID", help="the 12-character id after um_")
+
     args = parser.parse_args(argv)
-    if args.command == "serve":
-        return serve()
-    if args.command == "migrate":
-        return migrate()
+    try:
+        if args.command == "serve":
+            return serve()
+        if args.command == "migrate":
+            return migrate()
+        if args.command == "create-tenant":
+            return create_tenant(args.name)
+        if args.command == "create-key":
+            return create_key(args.tenant, args.scopes)
+        if args.command == "revoke-key":
+            return revoke_key(args.key_id)
+    except admin.AdminError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     parser.error(f"unknown command {args.command!r}")  # unreachable: argparse validates choices
