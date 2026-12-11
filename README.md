@@ -7,8 +7,8 @@ hour, day, month or in total.
 Built with Python, FastAPI and PostgreSQL 15+. It is designed for 50M+ events
 with heavy concurrent reads and writes.
 
-> Status: early work in progress. Batch ingest and the hourly rollup work;
-> the usage query endpoint is not built yet.
+> Status: early work in progress. Ingest, the hourly rollup and usage
+> queries work; the seed and benchmarks are not built yet.
 
 ## Design
 
@@ -81,6 +81,9 @@ KEY=$(docker compose run --rm -T migrate usage-meter create-key --tenant 1 --sco
 Clients send the key as `Authorization: Bearer <key>`. A revoked key may
 still be accepted for up to 60 seconds, the API's key cache lifetime.
 
+On the host, the same commands run as `uv run usage-meter create-tenant acme`
+and so on, using `OWNER_DATABASE_URL`.
+
 ### Sending events
 
 ```sh
@@ -93,10 +96,25 @@ curl -X POST http://127.0.0.1:8000/v1/events \
 
 Up to 1000 events and 1 MB per request. `occurred_at` must carry a timezone
 offset and fall within the last 35 days (up to 5 minutes ahead). See
-[docs/design.md](docs/design.md) section 4 for every validation rule.
+[docs/design.md](docs/design.md) section 4 for every validation rule, or
+`/docs` for the request schema.
 
-On the host, the same commands run as `uv run usage-meter create-tenant acme`
-and so on, using `OWNER_DATABASE_URL`.
+### Querying usage
+
+```sh
+curl -G http://127.0.0.1:8000/v1/usage -H "Authorization: Bearer $KEY" \
+  --data-urlencode "from=2026-12-01T00:00:00Z" --data-urlencode "to=2026-12-12T00:00:00Z" \
+  --data-urlencode "granularity=day" --data-urlencode "meter=api_calls"
+# -> {"from": ..., "to": ..., "granularity": "day",
+#     "data": [{"meter": "api_calls", "period_start": "2026-12-11T00:00:00Z",
+#               "sum": "1", "count": 1, "min": "1", "max": "1"}]}
+```
+
+`from` and `to` must be whole UTC hours, at most 400 days apart. `granularity`
+is `hour`, `day`, `month` (all UTC) or `total`. Omit `meter` for all meters,
+or repeat it. Results include events the worker has not folded yet, so they
+are exact as soon as ingest returns. Sums are decimal strings. Use
+`--data-urlencode` (or `%2B`) for offsets such as `+05:30`.
 
 ### Checking the rollup
 

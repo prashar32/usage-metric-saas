@@ -358,18 +358,26 @@ The worker (`usage-meter worker`, the `worker` compose service, as
 `GET /v1/usage?meter=api_calls&meter=storage_gb_hours&from=...&to=...&granularity=day`,
 scope `read`.
 
-- `from` and `to` are required, aligned to the UTC hour, `from < to`, and
-  span at most 400 days (configurable).
-- `meter` is optional and repeatable. Omitted means all meters.
-- `granularity` is `hour`, `day`, `month` or `total`. Day and month are UTC.
-- Decimals are returned as strings to keep them exact.
+- `from` (inclusive) and `to` (exclusive) are required, timezone-aware, on a
+  whole UTC hour (any offset is fine if the instant is on the hour), with
+  `from < to`, and span at most 400 days (`USAGE_MAX_RANGE_DAYS`).
+- `meter` is optional and repeatable, using the same pattern as ingest.
+  Omitted means all meters.
+- `granularity` is required: `hour`, `day`, `month` or `total`. Day and month
+  are UTC.
+- Invalid parameters give a 422 in FastAPI's shape, with `loc` naming the
+  parameter (`["query", "from"]`, `["query", "meter", 0]`, ...).
+- Response: `{"from", "to", "granularity", "data": [{"meter", "period_start",
+  "sum", "count", "min", "max"}]}`, ordered by meter then period.
+  `period_start` is omitted for `total`. Decimals (`sum`, `min`, `max`) are
+  JSON strings to keep them exact.
 
 One statement, so one snapshot sees each delta exactly once: either in
 `usage_hourly` or in `rollup_pending`.
 
 ```sql
 SELECT meter,
-       date_trunc($5, bucket, 'UTC')  AS period_start,   -- $5: hour | day | month
+       date_trunc($5::text, bucket, 'UTC') AS period_start,  -- $5: hour | day | month
        sum(value_sum)                 AS value_sum,
        sum(event_count)::bigint       AS event_count,
        min(value_min)                 AS value_min,
@@ -390,12 +398,22 @@ ORDER BY 1, 2;
 ```
 
 When no meter is given, the store uses a second variant of the statement
-without the `meter = ANY($4)` filter. It does not use an
-`$4 IS NULL OR ...` condition, which can stop a generic prepared plan from
-using the meter column of the index. `total` uses the same shape without
-the `period_start` column. The query also
-runs inside a transaction that sets `app.tenant_id`, so RLS applies as well
-as the explicit `tenant_id = $1`.
+without the `meter = ANY($4)` filter (the unit then moves to `$4`). It does
+not use an `$4 IS NULL OR ...` condition, which can stop a generic prepared
+plan from using the meter column of the index. `total` uses the same shape
+without the `period_start` column, grouped by meter only. That makes four
+statements in all, built once from fixed fragments in `store/usage.py`. The
+query runs inside `tenant_txn`, so RLS applies as well as the explicit
+`tenant_id = $1`.
+
+Plans (EXPLAIN ANALYZE as `meter_app`, 432k `usage_hourly` rows and 29k
+`rollup_pending` rows over 200 tenants): both variants use
+`usage_hourly_pkey` and `rollup_pending_tenant_meter_bucket_idx` with
+`tenant_id`, `meter` (when filtered) and the `bucket` range as index
+conditions, in custom and generic plans alike. There are no sequential
+scans. The RLS predicate turns into a one-time filter
+(`current_setting('app.tenant_id')::bigint = $1`), because the planner
+derives it from `tenant_id = $1`.
 
 A raw event listing endpoint is out of scope for v1. Raw rows exist for
 audit and verification.

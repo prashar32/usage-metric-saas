@@ -45,6 +45,8 @@ class Settings(BaseSettings):
     accept_window_days: int = Field(default=35, ge=1)
     # Tolerated client clock skew: occurred_at may be this far in the future.
     future_skew_seconds: int = Field(default=300, ge=0)
+    # Longest from..to range a usage query may span.
+    usage_max_range_days: int = Field(default=400, ge=1)
 
     # Rollup worker: deltas folded per statement, and the pause when a fold
     # comes back less than full.

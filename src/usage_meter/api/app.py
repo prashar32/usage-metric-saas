@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from usage_meter import __version__
-from usage_meter.api import health, ingest
+from usage_meter.api import health, ingest, usage
 from usage_meter.api.errors import register_error_handlers
 from usage_meter.auth import Authenticator, PoolKeyLookup
 from usage_meter.config import get_settings
@@ -37,6 +37,7 @@ def create_app() -> FastAPI:
     register_error_handlers(app)
     app.include_router(health.router)
     app.include_router(ingest.router)
+    app.include_router(usage.router)
     return app
 
 
