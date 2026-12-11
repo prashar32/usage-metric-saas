@@ -1,5 +1,6 @@
 """Database-unavailable errors become 503 with Retry-After, on every endpoint."""
 
+import socket
 from collections.abc import AsyncIterator
 
 import asyncpg
@@ -77,7 +78,13 @@ async def test_pool_acquire_timeout_is_503(migrated_db: PgDatabase) -> None:
     "error",
     [
         ConnectionRefusedError("refused"),
+        ConnectionResetError("reset by peer"),
         TimeoutError(),
+        socket.gaierror(8, "nodename nor servname provided, or not known"),
+        OSError(
+            "Multiple exceptions: [Errno 61] Connect call failed ('::1', 5432, 0, 0),"
+            " [Errno 61] Connect call failed ('127.0.0.1', 5432)"
+        ),
         asyncpg.ConnectionDoesNotExistError("connection was closed in the middle of operation"),
         asyncpg.TooManyConnectionsError("sorry, too many clients already"),
         asyncpg.CannotConnectNowError("the database system is starting up"),
@@ -113,3 +120,23 @@ async def test_statement_timeouts_are_not_mapped_to_503(app_pool: asyncpg.Pool) 
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         with pytest.raises(asyncpg.QueryCanceledError):  # reaches the server's 500 handling
             await client.get("/_test/slow")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [OSError(28, "No space left on device"), FileNotFoundError(2, "No such file")],
+    ids=["disk-full", "missing-file"],
+)
+async def test_unrelated_os_errors_stay_500(app_pool: asyncpg.Pool, error: OSError) -> None:
+    app = ingest_app(app_pool)
+
+    async def broken() -> None:
+        raise error
+
+    app.add_api_route("/_test/io", broken, methods=["GET"])
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/_test/io")
+
+    assert response.status_code == 500
+    assert response.headers.get("retry-after") is None

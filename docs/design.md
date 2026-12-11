@@ -239,8 +239,12 @@ answered with `503 {"detail": "Database unavailable, retry later"}` and
 `Retry-After: 5` by one app-wide exception handler. That covers connection
 failures, a lost connection (SQLSTATE class 08), pool acquire timeouts
 (`DB_ACQUIRE_TIMEOUT`, default 5 s), too many connections, and server
-startup or shutdown. A statement timeout is deliberately not mapped: it is
-about the request, not availability.
+startup or shutdown. Only connection-type OS errors count:
+`ConnectionError`, `TimeoutError`, `socket.gaierror`, and asyncio's plain
+`OSError("Multiple exceptions: ...")`, which it raises when every address of
+a host (for `localhost`, `::1` and `127.0.0.1`) refuses. Any other `OSError`
+(a full disk, a missing file) stays an ordinary 500. A statement timeout is
+deliberately not mapped either: it is about the request, not availability.
 
 Idempotency contract: an event's identity is `(event_id, occurred_at)` within
 a tenant. Retrying the same payload is always safe. Resending the same identity
