@@ -29,6 +29,7 @@ import asyncpg
 
 from usage_meter.config import Settings
 from usage_meter.db import connect_owner
+from usage_meter.partitions import ensure_event_partitions
 
 log = logging.getLogger(__name__)
 
@@ -147,10 +148,21 @@ async def apply_migrations(
 
 
 async def migrate_database(settings: Settings) -> list[Migration]:
-    """Connect with the owner DSN and apply pending migrations."""
+    """Connect with the owner DSN, apply pending migrations, then ensure event partitions.
+
+    Partitions are ensured on every run, from the month of
+    (now - ACCEPT_WINDOW_DAYS) to a few months ahead, using the configured window.
+    """
     conn = await connect_owner(settings)
     try:
-        return await apply_migrations(conn)
+        applied = await apply_migrations(conn)
+        created = await ensure_event_partitions(conn, settings.accept_window_days)
+        log.info(
+            "event partitions ensured for a %d-day window: %d created",
+            settings.accept_window_days,
+            created,
+        )
+        return applied
     finally:
         await conn.close()
 

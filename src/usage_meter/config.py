@@ -38,6 +38,10 @@ class Settings(BaseSettings):
     api_port: int = Field(default=8000, ge=1, le=65535)
     api_workers: int = Field(default=4, ge=1)
 
+    # Ingest acceptance window: occurred_at must be no older than this. Also
+    # decides which event partitions migrate (and later the worker) keep in place.
+    accept_window_days: int = Field(default=35, ge=1)
+
     log_level: LogLevel = "info"
 
     @model_validator(mode="after")

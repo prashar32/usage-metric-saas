@@ -433,9 +433,18 @@ it needs. The API container gets no owner or superuser credentials.
 
 ## 8. Partitions and retention
 
-- `ensure_events_partition(month date)` creates one monthly partition if it
-  is missing. `ensure_events_partitions(from_month, to_month)` covers a range.
-  These are plain SQL functions, with no pg_partman dependency.
+- `ensure_events_partition(month date) -> boolean` creates the partition for
+  the month containing `month` if it is missing, and returns whether it
+  created one. `ensure_events_partitions(from, to) -> integer` covers every
+  month from `from` to `to` inclusive and returns the number created. Both are
+  plpgsql functions owned by `meter_owner`, with `EXECUTE` revoked from
+  `PUBLIC`. No pg_partman dependency.
+  - Bounds are built in UTC with `make_timestamptz(y, m, 1, 0, 0, 0, 'UTC')`,
+    never from a date cast, which would follow the session `TimeZone`.
+  - The catalog (`pg_inherits`) is checked first, so a call for an existing
+    month takes no lock on `events`. Only the create path takes a
+    transaction-level advisory lock and checks again, so concurrent callers
+    cannot race to create the same partition.
 - Required range: every month from the month of `now() - ACCEPT_WINDOW_DAYS`
   through 3 months after the current month. Starting at the current month
   would not be enough: on a fresh install, valid late events from last month
@@ -443,10 +452,11 @@ it needs. The API container gets no owner or superuser credentials.
 - Migration `0002_events.sql` calls `ensure_events_partitions` for that range
   using the default 35-day window, so the partitions exist before the API
   serves its first request.
-- The worker re-ensures the same range, computed from the configured
-  `ACCEPT_WINDOW_DAYS`, at startup and then hourly (section 5). That also
-  covers a window configured above 35 days, and a long time between
-  migration and start. The seed creates the older months it needs.
+- `usage-meter migrate` re-ensures the same range on every run, computed
+  from the configured `ACCEPT_WINDOW_DAYS`, so a window above 35 days is
+  covered before the API starts. The worker re-ensures it at startup and
+  then hourly (section 5), which covers a long time between migration and
+  start. The seed creates the older months it needs.
 - Retention is manual in v1: `DROP TABLE events_yYYYYmMM` for a partition
   whose whole range lies outside the acceptance window. Dropping a partition
   inside the window would make valid late events fail. `usage_hourly` keeps

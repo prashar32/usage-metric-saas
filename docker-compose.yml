@@ -72,6 +72,8 @@ services:
     command: ["usage-meter", "migrate"]
     environment:
       OWNER_DATABASE_URL: postgresql://meter_owner:${METER_OWNER_PASSWORD:-meter_owner_dev}@db:5432/usage_meter
+      # Decides which event partitions are ensured on every run.
+      ACCEPT_WINDOW_DAYS: ${ACCEPT_WINDOW_DAYS:-35}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     depends_on:
       db:
