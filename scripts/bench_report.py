@@ -137,6 +137,31 @@ def followup_table(runs: list[dict[str, Any]]) -> None:
         )
 
 
+def after_fix_table(runs: list[dict[str, Any]]) -> None:
+    """The scenario 4 mix after the naptime fix (ab-nap1-* runs), median marked."""
+    ordered = sorted(runs, key=lambda r: r["ingest"]["accepted_per_s"])
+    median = ordered[len(ordered) // 2]
+    print(
+        "| Run | Accepted events/s | Ingest req/s | Ingest p50 / p95 / p99 ms | Read req/s | "
+        + " | ".join(f"{s} p50 / p95 / p99 ms" for s in SHAPES)
+        + " | Max lag s | Max depth | Errors |"
+    )
+    print("|---|---:|---:|---|---:|" + "---|" * len(SHAPES) + "---:|---:|---:|")
+    for r in sorted(runs, key=lambda r: r["label"]):
+        i = r["ingest"]
+        reads = sum(x["rps"] for x in r["reads"].values())
+        shapes = " | ".join(
+            f"{ms(r['reads'][s]['p50'])} / {ms(r['reads'][s]['p95'])} / {ms(r['reads'][s]['p99'])}"
+            for s in SHAPES
+        )
+        mark = " (median)" if r is median else ""
+        print(
+            f"| {r['label']}{mark} | {i['accepted_per_s']:,.0f} | {i['rps']:,.0f} | "
+            f"{ms(i['p50'])} / {ms(i['p95'])} / {ms(i['p99'])} | {reads:,.0f} | {shapes} | "
+            f"{r['rollup']['max_lag_s']:.1f} | {r['rollup']['max_depth']:,} | {errors(r)} |"
+        )
+
+
 def main() -> None:
     runs = load(Path(sys.argv[1] if len(sys.argv) > 1 else "bench-results"))
     groups = {p: [r for r in runs if r["label"].startswith(p)] for p in ("s1", "s2", "s3", "s4")}
@@ -146,6 +171,10 @@ def main() -> None:
     read_table(groups["s3"])
     print("\n### Scenario 4: mixed\n")
     mixed_tables(groups["s4"])
+    after_fix = [r for r in runs if r["label"].startswith("ab-nap1-")]
+    if after_fix:
+        print("\n### Mixed load after the fix (median of 3, ab-nap1-*)\n")
+        after_fix_table(after_fix)
     others = [r for r in runs if not any(r["label"].startswith(p) for p in groups)]
     if others:
         print("\n### Follow-up runs\n")

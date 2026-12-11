@@ -28,8 +28,10 @@ TENANT=$(docker compose run --rm -T migrate usage-meter create-tenant acme)
 KEY=$(docker compose run --rm -T migrate usage-meter create-key --tenant "$TENANT" --scopes ingest,read)
 ```
 
-Send events. Up to 1000 per request; `occurred_at` must carry a timezone
-offset and fall within the last 35 days. Retrying the same batch is safe:
+Send events. Up to 1000 per request and 1 MB per body (the body limit wins:
+1000 events with 2 KB of properties each would not fit); `occurred_at` must
+carry a timezone offset and fall within the last 35 days. Retrying the same
+batch is safe:
 
 ```sh
 NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -63,7 +65,7 @@ empty volume).
 ## Seeding 50M events and running the load test
 
 ```sh
-# About 2.5 minutes and 10 GB of disk at this size. On machines with less
+# 142.0 s and 9.02 GB of tables and indexes here. On machines with less
 # memory use --jobs 2: each job can use up to 512 MB of sort memory.
 docker compose run --rm -v "$PWD:/out" migrate usage-meter seed \
   --events 50000000 --months 12 --tenants 1000 --jobs 4 \
@@ -106,25 +108,29 @@ Each is argued in the [decision log](docs/design.md#14-decision-log).
 
 | | Result |
 |---|---|
-| Mixed load (8 writers, 8 readers; median of 3) | 46,005 events/s accepted, ingest p99 68 ms; 337 reads/s alongside, 12-month read p99 95 ms; 0 errors; max rollup lag 1.0 s |
-| Ingest saturation, batch 100 | ~121k events/s (1,222 requests/s) at 32 writers; p99 73 ms |
-| Ingest saturation, batch 1000 | ~216k events/s (218 requests/s) at 32 writers; p99 409 ms |
-| Read saturation (4-shape mix) | ~665 requests/s at 32 readers with 4 API processes; 736 with 8 (+13%: the machine's CPU, not the API alone) |
-| Seed: 50M events, 1,000 tenants, 12 months | 142 s (load 57 s, hourly rollup 76 s, vacuum 9 s) |
+| Mixed load after the naptime fix (8 writers, 8 readers; median of 3) | 46,005 events/s accepted, ingest p99 67.6 ms; 337 reads/s alongside, 12-month read p99 94.9 ms; 0 errors; max rollup lag 1.0 s |
+| Ingest saturation, batch 100 | 121,000 events/s (1,222 requests/s) at 32 writers; p99 73.3 ms |
+| Ingest saturation, batch 1000 | 216,417 events/s (218 requests/s) at 32 writers; p99 408.9 ms |
+| Read saturation (4-shape mix) | 663 requests/s at 32 readers (scenario 3, 4 API workers) |
+| Reads vs API workers | 649 -> 736 requests/s at 64 readers with 4 -> 8 API workers (+13%) |
+| Seed: 50M events, 1,000 tenants, 12 months | 142.0 s (load 56.9 s, hourly rollup 75.9 s, vacuum 9.0 s) |
 | Size at 50M events | events 4.25 GB + 2.31 GB indexes; usage_hourly 1.64 GB + 0.82 GB |
 | Correctness after load | `verify-rollup`: 0 mismatches for the 3 most-written tenants |
 
-Environment: Apple M5 Max laptop, Docker Desktop VM with 18 CPUs and 39 GiB,
-Postgres 17.12 with the settings in `docker-compose.yml`, 4 uvicorn workers.
+Environment: Apple M5 Max laptop, Docker Desktop VM with 18 CPUs and
+39.1 GiB, Postgres 17.12 with the settings in `docker-compose.yml`, 4 uvicorn
+workers. The mixed-load row is after the `autovacuum_naptime=1s` fix; the
+saturation rows were measured before it (default 60 s).
 
 Caveats:
 
 - Commits flush WAL through Docker Desktop's VM disk; a server disk differs.
-- The load generator ran on the same machine (it never passed 40% of a core
-  per process, so it was not the bottleneck, but it shares the CPUs).
+- The load generator ran on the same machine (it never went above 40% of a
+  core per process, so it was not the bottleneck, but it shares the CPUs).
 - Closed loop: fixed concurrency, so overload shows as latency, not backlog.
-- The dataset grew to 116M+ events during the load runs (reads touch only the
-  17M-row hourly rollup).
+- The dataset grew during the runs: 116M events by the end of the scenarios,
+  149,459,000 after the follow-up runs. Reads touch only the hourly rollup
+  (17M rows).
 - The seeded history is written in key order, so a tenant's rollup rows are
   clustered on disk; data folded over time will not be.
 
@@ -151,7 +157,7 @@ Caveats:
 Ranked by what the benchmarks showed:
 
 1. **Commit/WAL flush ceiling on one primary.** Ingest at batch 100 stops at
-   ~1.2k commits/s waiting on `WALWrite`. Mitigations: bigger batches (batch
+   1,222 commits/s waiting on `WALWrite`. Mitigations: bigger batches (batch
    1000 gave 1.8x), `commit_delay`, a log such as Kafka in front with bulk
    loads, then sharding by tenant.
 2. **The rollup queue depends on vacuum.** It needed `autovacuum_naptime=1s`
@@ -160,11 +166,13 @@ Ranked by what the benchmarks showed:
 3. **Long reads scale with hourly rows.** A tenant's 12-month read aggregates
    33k rows (29 ms of database time, 70% of all database time under mixed
    load). Daily or monthly rollups, and partitioning `usage_hourly`.
-4. **API CPU, then connections.** Reads saturate the API first; more
-   processes means more connections, so PgBouncer in transaction mode (with
-   asyncpg's statement cache off).
-5. **Storage and retention.** About 65 GB of events at 500M rows; partition
-   drops are manual today.
+4. **Machine CPU for reads, then connections.** Doubling API processes gave
+   +13% reads with neither container pegged; the likely limit is total CPU,
+   dominated by ~29 ms of database CPU per 12-month read. Cut that cost
+   first (item 3); scaling API processes out then needs more connections,
+   so PgBouncer in transaction mode (with asyncpg's statement cache off).
+5. **Storage and retention.** Events take 4.25 GB + 2.31 GB indexes per 50M,
+   so about 65 GB at 10x; partition drops are manual today.
 6. **Hot tenants.** One tenant can take most of the capacity; per-tenant rate
    limits.
 

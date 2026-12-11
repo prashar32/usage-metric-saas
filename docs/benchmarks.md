@@ -11,7 +11,7 @@ Measured numbers only. Each section says how to reproduce it. See
 | OS | macOS 27.2.1 |
 | Docker | Docker Desktop, engine 29.8.2, VM limits: 18 CPUs, 39.1 GiB RAM, 748 GB disk (460 GB free before the seed) |
 | Postgres | 17.12 (`postgres:17.12` image), no container CPU or memory limit |
-| Postgres settings | as in `docker-compose.yml`: `shared_buffers=1GB`, `effective_cache_size=3GB`, `max_connections=100`, `work_mem=16MB`, `maintenance_work_mem=512MB`, `max_wal_size=8GB`, `checkpoint_completion_target=0.9`, `random_page_cost=1.1`, `shm_size=1g`; from the load test on also `shared_preload_libraries=pg_stat_statements`, `pg_stat_statements.max=10000` |
+| Postgres settings | as in `docker-compose.yml`: `shared_buffers=1GB`, `effective_cache_size=3GB`, `max_connections=100`, `work_mem=16MB`, `maintenance_work_mem=512MB`, `max_wal_size=8GB`, `checkpoint_completion_target=0.9`, `random_page_cost=1.1`, `shm_size=1g`; from the load test on also `shared_preload_libraries=pg_stat_statements`, `pg_stat_statements.max=10000`; from the stall fix on also `autovacuum_naptime=1s` (scenarios 1-4 ran with the default 60 s) |
 | Seed sessions | `synchronous_commit=off`, `work_mem=512MB` (set by the seed itself) |
 | App | Python 3.13 image built from this repo, run through `docker compose run` |
 
@@ -107,8 +107,13 @@ The largest tenant (6,679,608 events): `checked 33112 buckets, 0 mismatch(es)`,
 ## Load test
 
 Run on 2026-12-11 (UTC) against the seeded dataset above, with the compose
-stack as configured in this commit: 4 uvicorn workers with a pool of 10 each,
+stack as configured at the time: 4 uvicorn workers with a pool of 10 each,
 one rollup worker with batch size 5000, and pg_stat_statements enabled.
+
+Scenarios 1-4 ran with the default `autovacuum_naptime` (60 s). The fix
+(`autovacuum_naptime=1s`, see "Follow-up: rollup queue stall fixed") came
+later, so rerunning the commands below now uses 1 s. The mixed-load numbers
+with the fix are in "Mixed load after the fix" further down.
 
 ### Method
 
@@ -189,7 +194,10 @@ The scenario 4 writer count (8) was chosen from scenario 1: 8 writers gave
 ### Results
 
 
-### Headline: mixed load (scenario 4, median of 3 runs)
+### Headline: mixed load before the naptime fix (scenario 4, median of 3 runs)
+
+These runs used the default `autovacuum_naptime` (60 s). For the same mix
+after the fix, see "Mixed load after the fix (median of 3, ab-nap1-*)".
 
 8 writers (batch 100) and 8 readers. The writers alone reached 86.6k
 events/s in scenario 1. With readers competing for the same API and
@@ -254,7 +262,7 @@ Median run (s4-mixed-w8-r8-run1), per read shape:
 - **Ingest, batch 1000:** 216k events/s at 218 requests/s. That is 1.8x the
   events at 18% of the commits, which points at a per-commit cost (see
   Findings).
-- **Reads:** throughput stops rising at 32 readers, at about 665 requests/s
+- **Reads:** throughput stops rising at 32 readers, at 663 requests/s
   in total.
 
 #### Scenario 4, run 3: a rollup stall (found here, fixed in a follow-up below)
@@ -629,7 +637,8 @@ Execution Time: 44.481 ms
 
 Found in scenario 4 run 3 above, explained there, fixed by setting
 `autovacuum_naptime=1s` in `docker-compose.yml`. Run on 2026-12-11 (UTC), on
-the dataset as the load tests left it (116M to 133M events).
+the dataset as the load tests left it: 116M events at the start, 123M after
+the first after-fix set, and 149,459,000 after the A/B runs (counted).
 
 ### Before and after
 
@@ -674,6 +683,21 @@ all three runs, so it can't be split by run.
 - **Throughput varies by up to about 20% between identical runs on this
   laptop** (28k to 52k events/s for the same configuration). Smaller
   differences are noise.
+
+### Mixed load after the fix (median of 3, ab-nap1-*)
+
+| Run | Accepted events/s | Ingest req/s | Ingest p50 / p95 / p99 ms | Read req/s | big_12m_day p50 / p95 / p99 ms | big_24h_hour p50 / p95 / p99 ms | small_month_total p50 / p95 / p99 ms | random_7d_day p50 / p95 / p99 ms | Max lag s | Max depth | Errors |
+|---|---:|---:|---|---:|---|---|---|---|---:|---:|---:|
+| ab-nap1-run1 | 52,158 | 527 | 10.3 / 41.6 / 75.4 | 277 | 74.5 / 101.2 / 117.6 | 15.2 / 34.2 / 49.5 | 9.6 / 13.9 / 16.9 | 10.7 / 15.5 / 18.8 | 1.0 | 2,611 | 0 |
+| ab-nap1-run2 | 42,138 | 425 | 14.7 / 30.7 / 90.7 | 331 | 64.7 / 85.8 / 98.5 | 9.8 / 24.4 / 37.1 | 7.6 / 13.4 / 17.8 | 9.2 / 14.8 / 18.8 | 1.2 | 2,309 | 0 |
+| ab-nap1-run3 (median) | 46,005 | 465 | 13.3 / 32.8 / 67.6 | 337 | 63.2 / 82.2 / 94.9 | 9.8 / 20.6 / 33.6 | 8.0 / 13.6 / 18.6 | 9.3 / 14.6 / 19.0 | 1.0 | 2,678 | 0 |
+
+The median run (`ab-nap1-run3`), in short: 46,005 accepted events/s with
+ingest p99 67.6 ms, 337 reads/s alongside with a 12-month read p99 of
+94.9 ms, max rollup lag 1.0 s, 0 errors. That's the same 8 writers and 8
+readers as the original scenario 4, with `autovacuum_naptime=1s`, a Postgres
+restart and a discarded warm-up run first. The whole set is the "1 s" rows of
+the A/B table above.
 
 ### Read ceiling with more API processes
 
@@ -725,8 +749,8 @@ docker compose up -d --wait api
      Absolute numbers on a server with a real disk will differ.
 2. **Reads saturate at 650-740 requests/s, and more API processes barely
    help.**
-   - **Ceiling:** about 665 requests/s for the four-shape mix with 4 API
-     processes, reached at 32 readers.
+   - **Ceiling:** 663 requests/s for the four-shape mix with 4 API
+     processes, reached at 32 readers (672 at 64).
    - **The API looked like the limit at first:** with 4 workers it ran at
      303-321% of 400%, while active database backends stayed flat at 4.5-4.8.
    - **Doubling the workers gave only 13% more** (649 to 736 requests/s), and

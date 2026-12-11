@@ -1,7 +1,8 @@
 # usage-meter design
 
-Status: agreed plan, before implementation. This document is updated as the
-code lands. When code and doc disagree, fix one of them in the same commit.
+Status: describes the implemented system (see section 16 for how it was
+built, commit by commit). When code and doc disagree, fix one of them in the
+same commit. Measured numbers live in docs/benchmarks.md.
 
 ## 1. Goals and non-goals
 
@@ -54,7 +55,7 @@ Each service is added to `docker-compose.yml` in the commit that creates its
 code (`migrate` in commit 3, `worker` in commit 7), so `docker compose up`
 starts cleanly at every commit.
 
-The seed is a separate command (`docker compose run --rm worker usage-meter seed ...`)
+The seed is a separate command (`docker compose run --rm migrate usage-meter seed ...`, as in the README)
 and is not part of `docker compose up`.
 
 ## 3. Data model
@@ -207,6 +208,9 @@ Validation (any failure rejects the whole batch with 422 and per-index errors):
 - Request body at most 1 MB, otherwise 413. The limit is enforced on the
   bytes actually read, so a chunked body without `Content-Length` is caught
   too; a `Content-Length` over the limit is rejected before reading.
+  The limits overlap: 1000 events with 2 KB of properties each would be
+  over 2 MB, so the body limit wins and such a batch gets a 413. Clients
+  sending large properties must send smaller batches.
 - `event_id`: 1 to 128 printable ASCII characters (0x20 to 0x7E).
 - `meter`: `^[a-z0-9][a-z0-9_.-]{0,63}$`.
 - `occurred_at`: required, an RFC 3339 string with an offset. Naive
@@ -675,8 +679,10 @@ report what we actually measure, including results that miss the target.
   - Ingest with a 1000-event batch.
   - Worker fold with a 5000-row batch.
   - Usage read: large tenant over 12 months, and small tenant over 1 month.
-  - What we check: partition pruning, index use, the RLS predicate showing
-    up as an index condition, and no sequential scans on hot paths.
+  - What we check: partition pruning, index use, how the RLS predicate
+    shows up (in practice as a one-time filter,
+    `current_setting('app.tenant_id')::bigint = $1`, derived from the
+    explicit `tenant_id = $1`), and no sequential scans on hot paths.
 - Results go into `docs/benchmarks.md`, with the commands used to reproduce
   them.
 
@@ -754,7 +760,9 @@ usage-metric-saas/
   docs/design.md  docs/benchmarks.md
 ```
 
-## 16. Commit plan
+## 16. Commit history
+
+The plan above was built in these commits (`git log` has the detail):
 
 1. Skeleton: pyproject (uv, ruff, mypy, pytest), LICENSE, README stub, this
    document, .gitignore.
@@ -765,11 +773,20 @@ usage-metric-saas/
 4. API key auth, CLI for tenants and keys, tests.
 5. Partitioned events table with RLS, partition functions, initial
    partitions for the acceptance window, tests.
-6. Ingest endpoint (events only), validation, idempotency and concurrency tests.
+6. Ingest endpoint (events only), validation, idempotency and concurrency
+   tests, app-wide 503 for database outages.
 7. Rollup tables with RLS, ingest writes deltas, worker fold and `worker`
    service (including partition upkeep), `verify-rollup`, tests.
 8. Usage query endpoint, read-invariant tests.
-9. Tenant isolation test suite (API, RLS fail-closed, direct partition access).
-10. Seed command.
-11. Load test script, EXPLAIN plans, `docs/benchmarks.md` with measured results.
-12. CI workflow (optional).
+9. Tenant isolation test suite (tenant ids in requests, pooled-connection
+   leaks, privilege allowlists).
+10. Seed command and the seed benchmark.
+11. Load test, EXPLAIN plans, pg_stat_statements, `docs/benchmarks.md`.
+12. Rollup queue stall fix (`autovacuum_naptime=1s`) with a before/after A/B,
+    and the API-workers read run.
+13. README rewrite, verified from a fresh clone.
+14. GitHub Actions CI.
+
+Then a docs and robustness pass before the first public push: README and
+benchmarks numbers reconciled, a lock timeout on partition upkeep, documented
+partial periods in usage reads, and narrower 503 error mapping.
