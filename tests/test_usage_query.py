@@ -411,3 +411,45 @@ async def test_usage_requires_the_read_scope(
         ingest_app(app_pool), ingest_only, start=_hour(2), end=_hour(1), granularity="total"
     )
     assert response.status_code == 403
+
+
+async def test_first_and_last_day_periods_are_clipped_to_the_range(
+    app_pool: asyncpg.Pool, owner_conn: asyncpg.Connection
+) -> None:
+    _, key = await _tenant(owner_conn)
+    app = ingest_app(app_pool)
+    day = _floor_hour(datetime.now(UTC) - timedelta(days=3)).replace(hour=0)
+    next_day = day + timedelta(days=1)
+    await _ingest(
+        app,
+        key,
+        [
+            event("before-from", occurred_at=day.replace(hour=9, minute=30), value="100"),
+            event("first-day", occurred_at=day.replace(hour=11, minute=15), value="1"),
+            event("last-day", occurred_at=next_day.replace(hour=4, minute=30), value="2"),
+            event("at-to", occurred_at=next_day.replace(hour=5), value="1000"),
+        ],
+    )
+
+    response = await _usage(
+        app,
+        key,
+        start=day.replace(hour=10),
+        end=next_day.replace(hour=5),
+        granularity="day",
+    )
+
+    assert response.status_code == 200
+    # Clipped to [10:00, next day 05:00): the 09:30 and 05:00 events are out,
+    # and each period still starts at midnight UTC.
+    assert [(r["period_start"], r["sum"], r["count"]) for r in response.json()["data"]] == [
+        (day.isoformat().replace("+00:00", "Z"), "1", 1),
+        (next_day.isoformat().replace("+00:00", "Z"), "2", 1),
+    ]
+
+
+def test_openapi_documents_partial_periods() -> None:
+    from usage_meter.api.app import create_app
+
+    description = create_app().openapi()["paths"]["/v1/usage"]["get"]["description"]
+    assert "Partial periods" in description

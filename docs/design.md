@@ -385,6 +385,14 @@ scope `read`.
   Omitted means all meters.
 - `granularity` is required: `hour`, `day`, `month` or `total`. Day and month
   are UTC.
+- Partial periods: only usage inside `[from, to)` is counted. With `day` or
+  `month`, if `from` or `to` falls inside a day or month (they only need to
+  be whole hours), the first or last period is clipped to the range, and its
+  `period_start` is still the start of that UTC day or month. For example,
+  `from=...T10:00:00Z` with `granularity=day` returns a period starting at
+  `T00:00:00Z` that covers only 10:00-24:00. Callers wanting whole periods
+  align `from`/`to` to day or month boundaries. This is stated in the
+  `/v1/usage` OpenAPI description too.
 - Invalid parameters give a 422 in FastAPI's shape, with `loc` naming the
   parameter (`["query", "from"]`, `["query", "meter", 0]`, ...).
 - Response: `{"from", "to", "granularity", "data": [{"meter", "period_start",

@@ -45,7 +45,9 @@ curl -s -X POST http://127.0.0.1:8000/v1/events \
 
 Query usage. `from` and `to` must be whole UTC hours, at most 400 days apart.
 Results include events the worker has not folded yet, so they are exact as
-soon as ingest returns:
+soon as ingest returns. Only `[from, to)` is counted: with `day` or `month`,
+a first or last period that `from`/`to` cuts into is partial, and its
+`period_start` is still the start of that UTC day or month:
 
 ```sh
 YEAR=$(date -u +%Y)

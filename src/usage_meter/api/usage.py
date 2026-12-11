@@ -88,6 +88,12 @@ async def get_usage(
     """Sum, count, min and max per meter, for the calling key's tenant only.
 
     Exact and current: deltas not yet folded into the hourly rollup are included.
+
+    Partial periods: only usage inside [from, to) is counted. With granularity
+    day or month, the first and last periods are therefore clipped when from
+    or to falls inside a day or month, and their period_start is still the
+    start of that UTC day or month. For example, from=2026-12-01T10:00:00Z with
+    granularity=day returns a 2026-12-01T00:00:00Z period covering 10:00-24:00.
     """
     _check_range(start, end, settings.usage_max_range_days)
     async with tenant_txn(
