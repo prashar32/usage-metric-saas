@@ -56,6 +56,23 @@ _STATEMENTS = {
 }
 
 
+def usage_statement(
+    tenant_id: int,
+    start: datetime,
+    end: datetime,
+    granularity: Granularity,
+    meters: Sequence[str] | None,
+) -> tuple[str, list[object]]:
+    """The statement variant and its arguments (also used by scripts/explain_plans.py)."""
+    total = granularity == "total"
+    args: list[object] = [tenant_id, start, end]
+    if meters:
+        args.append(list(meters))
+    if not total:
+        args.append(granularity)
+    return _STATEMENTS[(total, bool(meters))], args
+
+
 async def query_usage(
     conn: DbConn,
     tenant_id: int,
@@ -65,10 +82,5 @@ async def query_usage(
     meters: Sequence[str] | None,
 ) -> list[asyncpg.Record]:
     """Usage for one tenant over [start, end). Run inside tenant_txn for that tenant."""
-    total = granularity == "total"
-    args: list[object] = [tenant_id, start, end]
-    if meters:
-        args.append(list(meters))
-    if not total:
-        args.append(granularity)
-    return await conn.fetch(_STATEMENTS[(total, bool(meters))], *args)
+    sql, args = usage_statement(tenant_id, start, end, granularity, meters)
+    return await conn.fetch(sql, *args)

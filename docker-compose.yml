@@ -45,6 +45,11 @@ services:
       - --track_io_timing=on
       # Log statements slower than 1 s, to spot problems during load tests.
       - --log_min_duration_statement=1000
+      # Per-statement time and buffer statistics (pg_stat_statements view;
+      # the extension is created by docker/initdb and migration 0004).
+      - --shared_preload_libraries=pg_stat_statements
+      # Room for every distinct statement the app and tools run.
+      - --pg_stat_statements.max=10000
     # Parallel queries allocate dynamic shared memory in /dev/shm.
     # Docker's 64 MB default fails on large aggregates such as the seed's
     # rollup build.

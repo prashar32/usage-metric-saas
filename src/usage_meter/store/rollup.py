@@ -81,6 +81,9 @@ class QueueStats:
     lag_seconds: float  # age of the oldest pending delta; 0 when empty
 
 
+FOLD_SQL = _FOLD  # for scripts/explain_plans.py
+
+
 async def fold_once(conn: DbConn, batch_size: int) -> FoldResult:
     """Fold up to ``batch_size`` pending deltas into usage_hourly. Runs as meter_owner."""
     row = await conn.fetchrow(_FOLD, batch_size)

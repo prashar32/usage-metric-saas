@@ -18,6 +18,8 @@ htmlcov/
 
 # API keys written by `usage-meter seed --keys-out`
 .seed-keys.json
+# Raw JSON summaries from scripts/loadtest.py --out
+bench-results/
 
 # Claude Code local settings
 .claude/settings.local.json

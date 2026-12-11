@@ -36,18 +36,23 @@ RETURNING event_count
 """
 
 
-async def insert_events(conn: DbConn, tenant_id: int, events: Sequence[EventIn]) -> int:
-    """Insert a batch for one tenant and queue its deltas. Returns how many rows were new.
-
-    Must run inside tenant_txn for the same tenant: RLS checks every row.
-    """
-    rows = await conn.fetch(
-        _INSERT_EVENTS_AND_DELTAS,
+def insert_statement(tenant_id: int, events: Sequence[EventIn]) -> tuple[str, list[object]]:
+    """The ingest statement and its arguments (also used by scripts/explain_plans.py)."""
+    return _INSERT_EVENTS_AND_DELTAS, [
         tenant_id,
         [e.event_id for e in events],
         [e.meter for e in events],
         [e.occurred_at for e in events],
         [e.value for e in events],
         [None if e.properties is None else properties_json(e.properties) for e in events],
-    )
+    ]
+
+
+async def insert_events(conn: DbConn, tenant_id: int, events: Sequence[EventIn]) -> int:
+    """Insert a batch for one tenant and queue its deltas. Returns how many rows were new.
+
+    Must run inside tenant_txn for the same tenant: RLS checks every row.
+    """
+    sql, args = insert_statement(tenant_id, events)
+    rows = await conn.fetch(sql, *args)
     return sum(row["event_count"] for row in rows)

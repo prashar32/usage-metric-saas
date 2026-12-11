@@ -712,12 +712,14 @@ usage-metric-saas/
   README.md  LICENSE  pyproject.toml  uv.lock  .python-version  .env.example
   Dockerfile  .dockerignore  docker-compose.yml
   docker/initdb/01-roles.sql          # roles + database owner, first start only
+  docker/initdb/02-pg-stat-statements.sql
   src/usage_meter/
     migrations/                       # package data: ships inside the installed image
       0001_tenants_api_keys.sql       # privileges, tenants, api_keys, auth_lookup_key
       0002_events.sql                 # partitioned table, partition functions,
                                       # initial partitions, RLS
       0003_rollups.sql                # rollup_pending, usage_hourly, RLS
+      0004_pg_stat_statements.sql     # monitoring extension (warns if not superuser)
     config.py                         # pydantic-settings
     log.py                            # logging setup, per process
     db.py                             # pools, tenant_txn() sets app.tenant_id
@@ -738,7 +740,9 @@ usage-metric-saas/
     test_health.py  test_migrate.py  test_privileges.py  test_events_schema.py
     test_auth.py  test_auth_unit.py  test_cli.py  test_ingest.py  test_db_unavailable.py
     test_rollup.py  test_usage_query.py  test_tenant_isolation.py  test_seed.py
-  scripts/loadtest.py
+  scripts/loadtest.py                 # closed-loop load generator + per-second sampler
+  scripts/bench_report.py             # markdown tables from loadtest JSON
+  scripts/explain_plans.py            # EXPLAIN of the hot statements, app SQL
   docs/design.md  docs/benchmarks.md
 ```
 
