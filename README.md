@@ -1,201 +1,191 @@
 # usage-meter
 
 A usage-metering service for multi-tenant SaaS products. Tenants send usage
-events over HTTP, and each tenant can query only its own usage, aggregated by
-hour, day, month or in total.
+events over HTTP; each tenant can query only its own usage, by hour, day,
+month or in total. Python 3.13, FastAPI, asyncpg and PostgreSQL 17.
 
-Built with Python, FastAPI and PostgreSQL 15+. It is designed for 50M+ events
-with heavy concurrent reads and writes.
-
-> Status: early work in progress. Ingest, the hourly rollup, usage queries
-> and the seed work; the load test and benchmarks are not built yet.
-
-## Design
-
-The full design, including the tradeoffs behind it, is in
-[docs/design.md](docs/design.md). In short:
-
-- Raw events live in a table range-partitioned by month on `occurred_at`.
-  Writes are idempotent on `(tenant_id, occurred_at, event_id)`.
-- Batch ingest is one SQL statement. It inserts the events and appends
-  per-hour deltas to a small queue table.
-- A worker folds those deltas into an hourly rollup, applying each delta
-  exactly once.
-- Usage reads merge the rollup and the pending queue in one statement, so
-  results are exact and current.
-- API keys map to tenants. Row-level security in Postgres enforces tenant
-  isolation as a second layer behind the application checks.
+The design and its tradeoffs are in [docs/design.md](docs/design.md). Every
+number below comes from [docs/benchmarks.md](docs/benchmarks.md), with the
+commands to reproduce it.
 
 ## Quickstart
 
 Requires Docker with Compose v2.24 or later.
 
 ```sh
-docker compose up --build
+docker compose up -d --wait
 ```
 
-This starts:
+This builds the image and starts Postgres, runs the migrations (a one-shot
+`migrate` service), then starts the API on `127.0.0.1:8000` and the rollup
+worker. No `.env` file is needed; `.env.example` lists what you can change.
 
-- `db`: PostgreSQL 17 on `127.0.0.1:5432`, with settings sized for a laptop
-  (see the comments in `docker-compose.yml`).
-- `migrate`: one-shot. Applies pending schema migrations as `meter_owner`,
-  then exits.
-- `api`: the HTTP API on `127.0.0.1:8000`. Starts only after `migrate` has
-  finished successfully.
-- `worker`: folds queued usage deltas into the hourly rollup and keeps event
-  partitions in place. `docker compose stop worker` lets it finish the fold
-  in progress before it exits.
-
-Check that it is up:
+Create a tenant and an API key. The key is printed once and cannot be shown
+again:
 
 ```sh
-curl http://127.0.0.1:8000/healthz   # process alive, does not touch the database
-curl http://127.0.0.1:8000/readyz    # database reachable (503 if not)
+TENANT=$(docker compose run --rm -T migrate usage-meter create-tenant acme)
+KEY=$(docker compose run --rm -T migrate usage-meter create-key --tenant "$TENANT" --scopes ingest,read)
 ```
 
-No `.env` file is needed. To change passwords, ports, worker count or pool
-sizes, copy `.env.example` to `.env` and edit it.
-
-### Tenants and API keys
-
-The admin commands run as `meter_owner`. In compose, run them through the
-`migrate` service, which already has the owner connection settings:
+Send events. Up to 1000 per request; `occurred_at` must carry a timezone
+offset and fall within the last 35 days. Retrying the same batch is safe:
 
 ```sh
-docker compose run --rm migrate usage-meter create-tenant acme
-# -> prints the tenant id, e.g. 1
-
-docker compose run --rm migrate usage-meter create-key --tenant 1 --scopes ingest,read
-# -> prints the key once: um_<key_id>_<secret>. It cannot be shown again.
-
-docker compose run --rm migrate usage-meter revoke-key <key_id>
-```
-
-Results go to stdout and notes to stderr, so a key can be captured in a
-script. Use `-T` so stdout is not mixed with a terminal:
-
-```sh
-KEY=$(docker compose run --rm -T migrate usage-meter create-key --tenant 1 --scopes ingest)
-```
-
-Clients send the key as `Authorization: Bearer <key>`. A revoked key may
-still be accepted for up to 60 seconds, the API's key cache lifetime.
-
-On the host, the same commands run as `uv run usage-meter create-tenant acme`
-and so on, using `OWNER_DATABASE_URL`.
-
-### Sending events
-
-```sh
-curl -X POST http://127.0.0.1:8000/v1/events \
+NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+curl -s -X POST http://127.0.0.1:8000/v1/events \
   -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
-  -d '{"events": [{"event_id": "req-1", "meter": "api_calls",
-                   "occurred_at": "2026-12-11T10:15:00Z", "value": "1"}]}'
-# -> {"accepted": 1, "duplicates": 0}; sending it again gives {"accepted": 0, "duplicates": 1}
+  -d "{\"events\": [
+        {\"event_id\": \"req-1\", \"meter\": \"api_calls\", \"occurred_at\": \"$NOW\", \"value\": \"1\"},
+        {\"event_id\": \"req-2\", \"meter\": \"api_calls\", \"occurred_at\": \"$NOW\", \"value\": \"2.5\"}]}"
+# {"accepted":2,"duplicates":0}
 ```
 
-Up to 1000 events and 1 MB per request. `occurred_at` must carry a timezone
-offset and fall within the last 35 days (up to 5 minutes ahead). See
-[docs/design.md](docs/design.md) section 4 for every validation rule, or
-`/docs` for the request schema.
-
-### Querying usage
+Query usage. `from` and `to` must be whole UTC hours, at most 400 days apart.
+Results include events the worker has not folded yet, so they are exact as
+soon as ingest returns:
 
 ```sh
-curl -G http://127.0.0.1:8000/v1/usage -H "Authorization: Bearer $KEY" \
-  --data-urlencode "from=2026-12-01T00:00:00Z" --data-urlencode "to=2026-12-12T00:00:00Z" \
-  --data-urlencode "granularity=day" --data-urlencode "meter=api_calls"
-# -> {"from": ..., "to": ..., "granularity": "day",
-#     "data": [{"meter": "api_calls", "period_start": "2026-12-11T00:00:00Z",
-#               "sum": "1", "count": 1, "min": "1", "max": "1"}]}
+YEAR=$(date -u +%Y)
+curl -s -G http://127.0.0.1:8000/v1/usage -H "Authorization: Bearer $KEY" \
+  --data-urlencode "from=$YEAR-01-01T00:00:00Z" \
+  --data-urlencode "to=$((YEAR + 1))-01-01T00:00:00Z" \
+  --data-urlencode "granularity=day"
+# {"from":...,"to":...,"granularity":"day","data":[{"meter":"api_calls",
+#   "period_start":"...T00:00:00Z","sum":"3.5","count":2,"min":"1","max":"2.5"}]}
 ```
 
-`from` and `to` must be whole UTC hours, at most 400 days apart. `granularity`
-is `hour`, `day`, `month` (all UTC) or `total`. Omit `meter` for all meters,
-or repeat it. Results include events the worker has not folded yet, so they
-are exact as soon as ingest returns. Sums are decimal strings. Use
-`--data-urlencode` (or `%2B`) for offsets such as `+05:30`.
+`/docs` has the OpenAPI schema. Other admin commands: `revoke-key KEY_ID`,
+`verify-rollup [--tenant ID]`. To start over: `docker compose down -v`
+(deletes all data; the initdb scripts that create the roles run only on an
+empty volume).
 
-### Checking the rollup
-
-`verify-rollup` compares the hourly rollup (plus deltas not yet folded) with
-the raw events, in one consistent snapshot, and exits 1 on any mismatch:
+## Seeding 50M events and running the load test
 
 ```sh
-docker compose run --rm migrate usage-meter verify-rollup
-docker compose run --rm migrate usage-meter verify-rollup --tenant 1 \
-  --from 2026-12-01T00:00:00Z --to 2026-12-02T00:00:00Z
-```
-
-### Seeding a large dataset
-
-`usage-meter seed` loads a deterministic, skewed dataset straight into the
-database (a few large tenants, a long tail), builds the hourly rollup and
-optionally writes one API key per seed tenant. It is a separate command, not
-part of `docker compose up`. Mount the repo to get the keys file out of the
-container:
-
-```sh
+# About 2.5 minutes and 10 GB of disk at this size. On machines with less
+# memory use --jobs 2: each job can use up to 512 MB of sort memory.
 docker compose run --rm -v "$PWD:/out" migrate usage-meter seed \
   --events 50000000 --months 12 --tenants 1000 --jobs 4 \
   --keys-out /out/.seed-keys.json
+
+# Load test from the host: closed loop, keys from .seed-keys.json.
+uv sync
+uv run python scripts/loadtest.py --writers 8 --readers 8 --batch-size 100 \
+  --duration 60 --warmup 10 --processes 8 --label mixed --out bench-results
+uv run python scripts/bench_report.py bench-results   # markdown tables
+uv run python scripts/explain_plans.py                # plans of the hot statements
 ```
 
-It needs roughly 10 GB of free disk at that size. It refuses to run again
-over an existing seed unless you pass `--reset`. Timings from a real run are
-in [docs/benchmarks.md](docs/benchmarks.md).
+The scenario ladders behind the numbers below are listed in
+[docs/benchmarks.md](docs/benchmarks.md#commands).
 
-### Database roles and the initdb script
+## Key decisions
 
-On first start, `docker/initdb/01-roles.sql` creates two roles:
-`meter_owner` (owns the schema; used by migrations, the worker and the seed)
-and `meter_app` (used by the API; restricted, and subject to row-level
-security).
+Each is argued in the [decision log](docs/design.md#14-decision-log).
 
-Database and schema privileges (only these two roles may connect or use the
-`public` schema) are set by the first migration, not by the init script.
+- **PK `(tenant_id, occurred_at, event_id)`, `occurred_at` required:** Postgres
+  needs the partition key in every unique constraint; a client retry resends
+  the same timestamp, so `ON CONFLICT DO NOTHING` makes writes idempotent.
+- **Monthly range partitions on `occurred_at` and a 35-day acceptance window:**
+  queries and retention follow event time; the window guarantees the target
+  partition exists and bounds how late a month can change.
+- **Delta queue + worker fold + one-statement merged read:** ingest appends
+  per-hour deltas with no unique key (no hot-row contention); the worker folds
+  them exactly once; reads merge rollup and pending deltas in one snapshot,
+  so they are exact and current.
+- **RLS as a second isolation layer, two roles:** the API runs as `meter_app`
+  under fail-closed policies; migrations, worker and seed run as `meter_owner`.
+- **SHA-256 API keys and a bounded cache:** keys are random, so a slow hash
+  adds latency, not safety; the per-process cache holds key rows (never
+  verdicts), 60 s / 5 s TTLs, capped at 10k entries.
+- **Plain numbered SQL migrations:** partition, RLS and grant DDL is SQL anyway;
+  a 200-line runner with checksums and an advisory lock is easy to review.
 
-The Postgres image runs initdb scripts **only when the data volume is empty**.
-Changing the role passwords in `.env` later has no effect on an existing
-volume. To start over, delete the volume (this deletes all data):
+## Numbers we measured
 
-```sh
-docker compose down -v
-```
+| | Result |
+|---|---|
+| Mixed load (8 writers, 8 readers; median of 3) | 46,005 events/s accepted, ingest p99 68 ms; 337 reads/s alongside, 12-month read p99 95 ms; 0 errors; max rollup lag 1.0 s |
+| Ingest saturation, batch 100 | ~121k events/s (1,222 requests/s) at 32 writers; p99 73 ms |
+| Ingest saturation, batch 1000 | ~216k events/s (218 requests/s) at 32 writers; p99 409 ms |
+| Read saturation (4-shape mix) | ~665 requests/s at 32 readers with 4 API processes; 736 with 8 (+13%: the machine's CPU, not the API alone) |
+| Seed: 50M events, 1,000 tenants, 12 months | 142 s (load 57 s, hourly rollup 76 s, vacuum 9 s) |
+| Size at 50M events | events 4.25 GB + 2.31 GB indexes; usage_hourly 1.64 GB + 0.82 GB |
+| Correctness after load | `verify-rollup`: 0 mismatches for the 3 most-written tenants |
 
-### Connection budget
+Environment: Apple M5 Max laptop, Docker Desktop VM with 18 CPUs and 39 GiB,
+Postgres 17.12 with the settings in `docker-compose.yml`, 4 uvicorn workers.
 
-Each uvicorn worker has its own connection pool, so the API can open up to
-`API_WORKERS x DB_POOL_MAX` connections (4 x 10 = 40 by default). Keep that
-below Postgres `max_connections` (100), leaving room for the rollup worker,
-migrations and psql sessions. The API logs the total at startup.
+Caveats:
+
+- Commits flush WAL through Docker Desktop's VM disk; a server disk differs.
+- The load generator ran on the same machine (it never passed 40% of a core
+  per process, so it was not the bottleneck, but it shares the CPUs).
+- Closed loop: fixed concurrency, so overload shows as latency, not backlog.
+- The dataset grew to 116M+ events during the load runs (reads touch only the
+  17M-row hourly rollup).
+- The seeded history is written in key order, so a tenant's rollup rows are
+  clustered on disk; data folded over time will not be.
+
+## How we know it is fast and correct
+
+- **Load test** with per-second sampling of queue lag, wait events and CPU per
+  container, plus `pg_stat_statements` for where database time goes.
+- **EXPLAIN (ANALYZE, BUFFERS)** of every hot statement on the full dataset:
+  index scans only, no sequential scans, RLS reduced to a one-time filter.
+- **`verify-rollup`** compares the rollup with raw events in one snapshot;
+  run after load on the busiest tenants.
+- **Tests that fail without their fix** (each checked by removing the fix):
+  - parallel overlapping ingest batches deadlock without the `ORDER BY`;
+  - the fold fails ("cannot affect row a second time") without its `GROUP BY`;
+  - the read-invariant test (merged read equals raw events, checked 50+
+    times under concurrent ingest and folds) fails if the read skips pending
+    deltas;
+  - the session-leak test fails if the tenant setting is session-level
+    instead of transaction-local.
+- 160+ tests against real Postgres, including tenant isolation allowlists.
+
+## What breaks first at 10x
+
+Ranked by what the benchmarks showed:
+
+1. **Commit/WAL flush ceiling on one primary.** Ingest at batch 100 stops at
+   ~1.2k commits/s waiting on `WALWrite`. Mitigations: bigger batches (batch
+   1000 gave 1.8x), `commit_delay`, a log such as Kafka in front with bulk
+   loads, then sharding by tenant.
+2. **The rollup queue depends on vacuum.** It needed `autovacuum_naptime=1s`
+   to stay healthy at ~5k deltas/s. Next step: partitioned or rotating queue
+   tables cleared with `TRUNCATE` instead of `DELETE`.
+3. **Long reads scale with hourly rows.** A tenant's 12-month read aggregates
+   33k rows (29 ms of database time, 70% of all database time under mixed
+   load). Daily or monthly rollups, and partitioning `usage_hourly`.
+4. **API CPU, then connections.** Reads saturate the API first; more
+   processes means more connections, so PgBouncer in transaction mode (with
+   asyncpg's statement cache off).
+5. **Storage and retention.** About 65 GB of events at 500M rows; partition
+   drops are manual today.
+6. **Hot tenants.** One tenant can take most of the capacity; per-tenant rate
+   limits.
+
+## With more time
+
+From the [future work](docs/design.md#13-future-work) list: local-time days
+(15-minute buckets), strict dedup independent of `occurred_at`, distinct
+counts and group-by on properties, daily rollups, `rebuild-rollup` and a
+retention command, corrections and billing-period finalization, an HTTP admin
+API, rate limits, metrics, and tenant deletion and export.
 
 ## Development
 
-Requires [uv](https://docs.astral.sh/uv/).
-
 ```sh
 uv sync
-uv run ruff check .
-uv run ruff format --check .
-uv run mypy
-docker compose up -d db   # the database tests need it
-uv run pytest
+docker compose up -d db                     # the database tests need it
+uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pytest
 ```
 
-Database tests connect as the `postgres` superuser, create a throwaway
-database for the run, and drop it at the end. The dev database is never
-touched. If Postgres is not reachable, those tests are skipped with a message.
-Set `TEST_ADMIN_DATABASE_URL` if your superuser DSN differs from the default
-`postgresql://postgres:postgres_dev@localhost:5432/postgres`.
-
-To run the API on the host against the compose database:
-
-```sh
-docker compose up -d db
-uv run usage-meter migrate
-uv run usage-meter serve
-```
+Database tests create a throwaway database per run and never touch the dev
+data; they skip with a message if Postgres is not reachable.
 
 ## License
 
