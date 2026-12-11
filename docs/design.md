@@ -554,7 +554,7 @@ report what we actually measure, including results that miss the target.
 ```
 usage-metric-saas/
   README.md  LICENSE  pyproject.toml  uv.lock  .python-version  .env.example
-  Dockerfile  docker-compose.yml
+  Dockerfile  .dockerignore  docker-compose.yml
   docker/initdb/01-roles.sql
   migrations/
     0001_tenants_api_keys.sql
@@ -563,19 +563,20 @@ usage-metric-saas/
     0003_rollups.sql                  # rollup_pending, usage_hourly, RLS
   src/usage_meter/
     config.py                         # pydantic-settings
+    log.py                            # logging setup, per process
     db.py                             # pools, tenant_txn() sets app.tenant_id
     auth.py                           # key format, hashing, cache, FastAPI dependency
     schemas.py                        # request/response models
     migrate.py
-    cli.py                            # migrate, create-tenant, create-key, revoke-key,
-                                      # seed, verify-rollup
+    cli.py                            # serve, migrate, create-tenant, create-key,
+                                      # revoke-key, seed, verify-rollup
     seed.py
     api/    app.py  ingest.py  usage.py  health.py
     store/  events.py  usage.py  rollup.py   # all SQL lives here, no ORM
     worker/ main.py  fold.py  partitions.py
   tests/
     conftest.py
-    test_auth.py  test_ingest.py  test_idempotency.py  test_concurrency.py
+    test_health.py  test_auth.py  test_ingest.py  test_idempotency.py  test_concurrency.py
     test_rollup.py  test_usage_query.py  test_tenant_isolation.py  test_partitions.py
   scripts/loadtest.py
   docs/design.md  docs/benchmarks.md

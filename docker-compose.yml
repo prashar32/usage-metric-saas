@@ -1,0 +1,94 @@
+# Local development stack. Services are added in the commit that creates their
+# code, so `docker compose up` works at every commit.
+#
+# Defaults work without a .env file. To override, copy .env.example to .env.
+
+name: usage-meter
+
+services:
+  db:
+    image: postgres:17.12
+    environment:
+      POSTGRES_DB: usage_meter
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres_dev}
+      # Read by docker/initdb/01-roles.sql on first start only.
+      METER_OWNER_PASSWORD: ${METER_OWNER_PASSWORD:-meter_owner_dev}
+      METER_APP_PASSWORD: ${METER_APP_PASSWORD:-meter_app_dev}
+    # Settings sized for a laptop that gives Postgres about 4 GB of RAM.
+    command:
+      - postgres
+      # ~25% of the RAM budget for Postgres' own page cache.
+      - --shared_buffers=1GB
+      # Planner hint: shared_buffers plus the OS page cache we expect to have.
+      - --effective_cache_size=3GB
+      # Must exceed API_WORKERS x DB_POOL_MAX (40 by default) plus the
+      # rollup worker, migrations and a few psql sessions.
+      - --max_connections=100
+      # Per sort/hash node, per query. Rollup reads are small; keep it modest.
+      - --work_mem=16MB
+      # Index builds and VACUUM, mainly during the seed.
+      - --maintenance_work_mem=512MB
+      # Allow more WAL between checkpoints so the 50M-row seed does not
+      # trigger a checkpoint every few seconds.
+      - --max_wal_size=8GB
+      # Spread checkpoint writes over most of the interval.
+      - --checkpoint_completion_target=0.9
+      # SSD: random reads cost about the same as sequential reads.
+      - --random_page_cost=1.1
+      # I/O timings in EXPLAIN (ANALYZE, BUFFERS) output, for benchmarks.
+      - --track_io_timing=on
+      # Log statements slower than 1 s, to spot problems during load tests.
+      - --log_min_duration_statement=1000
+    # Parallel queries allocate dynamic shared memory in /dev/shm.
+    # Docker's 64 MB default fails on large aggregates such as the seed's
+    # rollup build.
+    shm_size: 1g
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Runs only when the pgdata volume is empty.
+      - ./docker/initdb:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:${PG_HOST_PORT:-5432}:5432"
+    healthcheck:
+      # Check over TCP on purpose. During first-start init, the entrypoint runs
+      # a temporary server on the Unix socket only, so a socket check would
+      # report healthy before the initdb scripts have created the roles.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d usage_meter"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 20s
+    restart: unless-stopped
+
+  api:
+    build: .
+    image: usage-meter:dev
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Overrides any host-oriented URL from .env: inside compose the host is db.
+      APP_DATABASE_URL: postgresql://meter_app:${METER_APP_PASSWORD:-meter_app_dev}@db:5432/usage_meter
+      # Listen on all interfaces inside the container; the published port is
+      # still bound to 127.0.0.1 on the host.
+      API_HOST: 0.0.0.0
+    ports:
+      - "127.0.0.1:${API_HOST_PORT:-8000}:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  pgdata:

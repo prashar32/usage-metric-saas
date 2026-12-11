@@ -7,7 +7,8 @@ hour, day, month or in total.
 Built with Python, FastAPI and PostgreSQL 15+. It is designed for 50M+ events
 with heavy concurrent reads and writes.
 
-> Status: early work in progress. Nothing here is usable yet.
+> Status: early work in progress. The stack starts and serves health checks;
+> ingest and usage queries are not built yet.
 
 ## Design
 
@@ -27,8 +28,49 @@ The full design, including the tradeoffs behind it, is in
 
 ## Quickstart
 
-Coming soon: `docker compose up` will start Postgres, run migrations and start
-the API and the rollup worker.
+Requires Docker with Compose v2.24 or later.
+
+```sh
+docker compose up --build
+```
+
+This starts:
+
+- `db`: PostgreSQL 17 on `127.0.0.1:5432`, with settings sized for a laptop
+  (see the comments in `docker-compose.yml`).
+- `api`: the HTTP API on `127.0.0.1:8000`.
+
+Check that it is up:
+
+```sh
+curl http://127.0.0.1:8000/healthz   # process alive, does not touch the database
+curl http://127.0.0.1:8000/readyz    # database reachable (503 if not)
+```
+
+No `.env` file is needed. To change passwords, ports, worker count or pool
+sizes, copy `.env.example` to `.env` and edit it.
+
+### Database roles and the initdb script
+
+On first start, `docker/initdb/01-roles.sql` creates two roles:
+`meter_owner` (owns the schema; used by migrations, the worker and the seed)
+and `meter_app` (used by the API; restricted, and subject to row-level
+security).
+
+The Postgres image runs initdb scripts **only when the data volume is empty**.
+Changing the role passwords in `.env` later has no effect on an existing
+volume. To start over, delete the volume (this deletes all data):
+
+```sh
+docker compose down -v
+```
+
+### Connection budget
+
+Each uvicorn worker has its own connection pool, so the API can open up to
+`API_WORKERS x DB_POOL_MAX` connections (4 x 10 = 40 by default). Keep that
+below Postgres `max_connections` (100), leaving room for the rollup worker,
+migrations and psql sessions. The API logs the total at startup.
 
 ## Development
 
@@ -40,6 +82,13 @@ uv run ruff check .
 uv run ruff format --check .
 uv run mypy
 uv run pytest
+```
+
+To run the API on the host against the compose database:
+
+```sh
+docker compose up -d db
+uv run usage-meter serve
 ```
 
 ## License
