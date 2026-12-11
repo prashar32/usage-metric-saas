@@ -7,8 +7,8 @@ hour, day, month or in total.
 Built with Python, FastAPI and PostgreSQL 15+. It is designed for 50M+ events
 with heavy concurrent reads and writes.
 
-> Status: early work in progress. Ingest, the hourly rollup and usage
-> queries work; the seed and benchmarks are not built yet.
+> Status: early work in progress. Ingest, the hourly rollup, usage queries
+> and the seed work; the load test and benchmarks are not built yet.
 
 ## Design
 
@@ -126,6 +126,24 @@ docker compose run --rm migrate usage-meter verify-rollup
 docker compose run --rm migrate usage-meter verify-rollup --tenant 1 \
   --from 2026-12-01T00:00:00Z --to 2026-12-02T00:00:00Z
 ```
+
+### Seeding a large dataset
+
+`usage-meter seed` loads a deterministic, skewed dataset straight into the
+database (a few large tenants, a long tail), builds the hourly rollup and
+optionally writes one API key per seed tenant. It is a separate command, not
+part of `docker compose up`. Mount the repo to get the keys file out of the
+container:
+
+```sh
+docker compose run --rm -v "$PWD:/out" migrate usage-meter seed \
+  --events 50000000 --months 12 --tenants 1000 --jobs 4 \
+  --keys-out /out/.seed-keys.json
+```
+
+It needs roughly 10 GB of free disk at that size. It refuses to run again
+over an existing seed unless you pass `--reset`. Timings from a real run are
+in [docs/benchmarks.md](docs/benchmarks.md).
 
 ### Database roles and the initdb script
 

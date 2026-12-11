@@ -16,5 +16,8 @@ dist/
 .coverage
 htmlcov/
 
+# API keys written by `usage-meter seed --keys-out`
+.seed-keys.json
+
 # Claude Code local settings
 .claude/settings.local.json

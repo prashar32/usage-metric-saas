@@ -564,25 +564,44 @@ service must either wait that long or handle adjustments.
 
 ## 10. Seed (50M events)
 
-`usage-meter seed --events 50000000 --months 12 --tenants 1000 [--keys-out FILE]`
+`usage-meter seed --events N --months M --tenants T [--jobs J] [--keys-out FILE] [--reset]`
 
-- Runs as `meter_owner`, writes directly with SQL and bypasses the API.
-- Creates `seed-tenant-NNNN` tenants with skewed sizes: weights follow a
-  Zipf-like curve, so a few large tenants hold a large share of events and
-  there is a long tail of small ones. Each tenant gets 3 to 5 meters.
-- Loads month by month, oldest first. Each month is one
-  `INSERT ... SELECT` from `generate_series` with a `LATERAL` join over the
-  tenants (per-tenant row counts for that month). The session uses
-  `synchronous_commit = off`.
-- `properties` is small or null, for example `{"region": "r2"}` on a fraction
-  of rows.
-- Prints rows and elapsed time for each month, then the total.
-- After all months: builds `usage_hourly` with one `INSERT ... SELECT ...
-  GROUP BY` over the seed tenants, without going through `rollup_pending`.
-  Then runs `VACUUM ANALYZE` on the touched tables.
-- Optionally writes an ingest+read key for each seed tenant to `--keys-out`,
-  for the load test. That file is gitignored.
-- Refuses to run if seed tenants already exist, unless `--reset` is given.
+- Runs as `meter_owner`, writes directly with SQL and bypasses the API, the
+  acceptance window and `rollup_pending`.
+- Tenants `seed-tenant-NNNN`. Size weight is `1/rank` (Zipf, exponent 1), so
+  a few large tenants hold a large share of events and there is a long tail.
+  Each tenant gets 3 to 5 meters, drawn with a fixed random seed.
+- Months are the last M calendar months in UTC, including the current one up
+  to "now". Event counts are allocated exactly (largest remainder): to months
+  in proportion to the time each covers, then to tenants by weight. No event
+  is in the future.
+- Deterministic: every row value (`occurred_at`, `event_id` = `sYYYYMM-n`,
+  `meter`, `value`, `properties`) is a pure function of the tenant's rank,
+  the month and the row number. It never depends on database ids or
+  `random()`, so the same inputs and the same "now" give the same data.
+- Each month is one `INSERT ... SELECT` from `unnest(tenants)` with a
+  `LATERAL generate_series` (bigint), written straight into that month's
+  partition and ordered by `(tenant_id, occurred_at)`, so the primary key is
+  appended to instead of split. Months load in parallel (`--jobs`, default
+  4), each on its own connection and partition, so jobs do not contend.
+  Seed sessions use `synchronous_commit = off` and `work_mem = 512MB`: a
+  month sorts in memory at about 95 MB per million rows, and with 4 jobs that
+  can add up to 2 GB.
+- `properties` is `{"region": "rN"}` on every tenth row, null otherwise.
+- Prints rows and seconds per month, then the load total.
+- Then builds `usage_hourly` with one `INSERT ... SELECT ... GROUP BY`
+  ordered by key, over the seed tenants, without going through
+  `rollup_pending`. Then `VACUUM ANALYZE events` and `usage_hourly`. Prints
+  the total time and the table and index sizes.
+- `--keys-out FILE` writes an ingest+read key per seed tenant as JSON
+  (`{"tenants": [{"tenant_id", "rank", "events", "meters", "key"}]}`, largest
+  first) with mode 0600, for the load test. `.seed-keys.json` is gitignored.
+- If seed tenants already exist, the seed refuses to run unless `--reset` is
+  given. `--reset` truncates every data table (`RESTART IDENTITY`) when only
+  seed tenants exist. Otherwise it deletes the seed tenants' rows, which is
+  much slower at this size.
+- Not atomic: each month commits on its own. A failed run leaves the seed
+  tenants and any finished months behind, and `--reset` clears them.
 
 If per-month loading turns out too slow, a possible improvement is: load each
 month into a standalone table without indexes, build the PK, add a matching
@@ -718,7 +737,7 @@ usage-metric-saas/
     conftest.py  helpers.py
     test_health.py  test_migrate.py  test_privileges.py  test_events_schema.py
     test_auth.py  test_auth_unit.py  test_cli.py  test_ingest.py  test_db_unavailable.py
-    test_rollup.py  test_usage_query.py  test_tenant_isolation.py
+    test_rollup.py  test_usage_query.py  test_tenant_isolation.py  test_seed.py
   scripts/loadtest.py
   docs/design.md  docs/benchmarks.md
 ```

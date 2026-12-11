@@ -13,6 +13,7 @@ import signal
 import sys
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 
 import asyncpg
 import uvicorn
@@ -22,6 +23,8 @@ from usage_meter.config import get_settings
 from usage_meter.db import connect_owner
 from usage_meter.log import configure_logging
 from usage_meter.migrate import MigrationError, migrate_database
+from usage_meter.seed import SeedOptions
+from usage_meter.seed import seed as run_seed
 from usage_meter.verify import format_mismatch, verify_rollup
 from usage_meter.worker.main import run_worker
 
@@ -94,6 +97,13 @@ def verify(tenant_id: int | None, start: datetime | None, end: datetime | None) 
         file=sys.stderr,
     )
     return 0 if result.ok else 1
+
+
+def seed(options: SeedOptions) -> int:
+    settings = get_settings()
+    configure_logging(settings.log_level)
+    asyncio.run(run_seed(settings, options))
+    return 0
 
 
 def _hour(value: str) -> datetime:
@@ -186,6 +196,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--from", dest="start", type=_hour, metavar="TIME", help="whole UTC hour")
     p.add_argument("--to", dest="end", type=_hour, metavar="TIME", help="whole UTC hour")
 
+    p = commands.add_parser(
+        "seed", help="load a large deterministic dataset with direct SQL (as the owner role)"
+    )
+    p.add_argument("--events", type=int, required=True, metavar="N", help="total events")
+    p.add_argument("--months", type=int, required=True, metavar="M", help="months back from now")
+    p.add_argument("--tenants", type=int, required=True, metavar="T", help="seed tenants")
+    p.add_argument("--jobs", type=int, default=4, metavar="J", help="months loaded in parallel")
+    p.add_argument(
+        "--keys-out", type=Path, metavar="FILE", help="write an ingest+read key per tenant (JSON)"
+    )
+    p.add_argument(
+        "--reset", action="store_true", help="replace existing seed tenants and their data"
+    )
+
     args = parser.parse_args(argv)
     try:
         if args.command == "serve":
@@ -202,6 +226,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             return worker()
         if args.command == "verify-rollup":
             return verify(args.tenant, args.start, args.end)
+        if args.command == "seed":
+            return seed(
+                SeedOptions(
+                    events=args.events,
+                    months=args.months,
+                    tenants=args.tenants,
+                    jobs=args.jobs,
+                    keys_out=args.keys_out,
+                    reset=args.reset,
+                )
+            )
     except admin.AdminError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

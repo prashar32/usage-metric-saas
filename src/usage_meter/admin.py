@@ -7,13 +7,14 @@ from collections.abc import Iterable
 import asyncpg
 
 from usage_meter.auth import ALL_SCOPES, generate_key
+from usage_meter.db import DbConn
 
 
 class AdminError(Exception):
     """An admin command was refused. The message is meant for the operator."""
 
 
-async def create_tenant(conn: asyncpg.Connection[asyncpg.Record], name: str) -> int:
+async def create_tenant(conn: DbConn, name: str) -> int:
     """Create a tenant and return its id."""
     if not 1 <= len(name) <= 200:
         raise AdminError("tenant name must be 1 to 200 characters")
@@ -37,9 +38,7 @@ def parse_scopes(value: str) -> list[str]:
     return scopes
 
 
-async def create_key(
-    conn: asyncpg.Connection[asyncpg.Record], tenant_id: int, scopes: Iterable[str]
-) -> str:
+async def create_key(conn: DbConn, tenant_id: int, scopes: Iterable[str]) -> str:
     """Create an API key for a tenant and return the full key. Only its hash is stored."""
     scope_list = parse_scopes(",".join(scopes))
     new = generate_key()
@@ -56,7 +55,7 @@ async def create_key(
     return new.token
 
 
-async def revoke_key(conn: asyncpg.Connection[asyncpg.Record], key_id: str) -> bool:
+async def revoke_key(conn: DbConn, key_id: str) -> bool:
     """Revoke a key. Returns False if it was already revoked."""
     revoked = await conn.fetchval(
         "UPDATE api_keys SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL RETURNING id",
