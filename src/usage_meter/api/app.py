@@ -8,7 +8,8 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from usage_meter import __version__
-from usage_meter.api import health
+from usage_meter.api import health, ingest
+from usage_meter.api.errors import register_error_handlers
 from usage_meter.auth import Authenticator, PoolKeyLookup
 from usage_meter.config import get_settings
 from usage_meter.db import create_app_pool
@@ -22,7 +23,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     configure_logging(settings.log_level)
     pool = await create_app_pool(settings)
     app.state.pool = pool
-    app.state.authenticator = Authenticator(PoolKeyLookup(pool))
+    app.state.authenticator = Authenticator(
+        PoolKeyLookup(pool, acquire_timeout=settings.db_acquire_timeout)
+    )
     try:
         yield
     finally:
@@ -31,7 +34,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 def create_app() -> FastAPI:
     app = FastAPI(title="usage-meter", version=__version__, lifespan=lifespan)
+    register_error_handlers(app)
     app.include_router(health.router)
+    app.include_router(ingest.router)
     return app
 
 

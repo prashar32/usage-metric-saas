@@ -7,8 +7,8 @@ hour, day, month or in total.
 Built with Python, FastAPI and PostgreSQL 15+. It is designed for 50M+ events
 with heavy concurrent reads and writes.
 
-> Status: early work in progress. The stack starts, migrates the schema and
-> serves health checks; ingest and usage queries are not built yet.
+> Status: early work in progress. Batch ingest works; the hourly rollup and
+> usage queries are not built yet.
 
 ## Design
 
@@ -77,6 +77,20 @@ KEY=$(docker compose run --rm -T migrate usage-meter create-key --tenant 1 --sco
 
 Clients send the key as `Authorization: Bearer <key>`. A revoked key may
 still be accepted for up to 60 seconds, the API's key cache lifetime.
+
+### Sending events
+
+```sh
+curl -X POST http://127.0.0.1:8000/v1/events \
+  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"events": [{"event_id": "req-1", "meter": "api_calls",
+                   "occurred_at": "2026-12-11T10:15:00Z", "value": "1"}]}'
+# -> {"accepted": 1, "duplicates": 0}; sending it again gives {"accepted": 0, "duplicates": 1}
+```
+
+Up to 1000 events and 1 MB per request. `occurred_at` must carry a timezone
+offset and fall within the last 35 days (up to 5 minutes ahead). See
+[docs/design.md](docs/design.md) section 4 for every validation rule.
 
 On the host, the same commands run as `uv run usage-meter create-tenant acme`
 and so on, using `OWNER_DATABASE_URL`.

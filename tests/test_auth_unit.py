@@ -2,10 +2,9 @@
 
 import pytest
 
-from tests.helpers import FakeClock
+from tests.helpers import FakeClock, FakeLookup
 from usage_meter.auth import (
     Authenticator,
-    KeyRecord,
     ParsedKey,
     generate_key,
     hash_secret,
@@ -73,21 +72,6 @@ def test_generated_keys_round_trip_through_the_parser() -> None:
 
 
 # --- authenticator cache --------------------------------------------------------
-
-
-class FakeLookup:
-    def __init__(self) -> None:
-        self.records: dict[str, KeyRecord] = {}
-        self.calls: list[str] = []
-
-    async def __call__(self, key_id: str) -> KeyRecord | None:
-        self.calls.append(key_id)
-        return self.records.get(key_id)
-
-    def add(self, tenant_id: int = 7, scopes: frozenset[str] = frozenset({"read"})) -> str:
-        new = generate_key()
-        self.records[new.key_id] = KeyRecord(tenant_id, new.secret_hash, scopes)
-        return new.token
 
 
 def _wrong_secret(token: str) -> str:

@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     db_pool_min: int = Field(default=2, ge=0)
     db_pool_max: int = Field(default=10, ge=1)
     db_connect_timeout: float = Field(default=5.0, gt=0)
+    # Longest a request waits for a pooled connection before answering 503.
+    db_acquire_timeout: float = Field(default=5.0, gt=0)
 
     # 127.0.0.1 by default; docker-compose.yml sets 0.0.0.0 inside the container.
     api_host: str = "127.0.0.1"
@@ -41,6 +43,8 @@ class Settings(BaseSettings):
     # Ingest acceptance window: occurred_at must be no older than this. Also
     # decides which event partitions migrate (and later the worker) keep in place.
     accept_window_days: int = Field(default=35, ge=1)
+    # Tolerated client clock skew: occurred_at may be this far in the future.
+    future_skew_seconds: int = Field(default=300, ge=0)
 
     log_level: LogLevel = "info"
 

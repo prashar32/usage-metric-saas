@@ -195,24 +195,47 @@ Only the worker and the seed write to it.
 
 Validation (any failure rejects the whole batch with 422 and per-index errors):
 
-- 1 to 1000 events per batch, request body at most 1 MB.
-- `event_id`: 1 to 128 printable ASCII characters.
+- 1 to 1000 events per batch. Unknown fields are rejected.
+- Request body at most 1 MB, otherwise 413. The limit is enforced on the
+  bytes actually read, so a chunked body without `Content-Length` is caught
+  too; a `Content-Length` over the limit is rejected before reading.
+- `event_id`: 1 to 128 printable ASCII characters (0x20 to 0x7E).
 - `meter`: `^[a-z0-9][a-z0-9_.-]{0,63}$`.
-- `occurred_at`: required, must carry a timezone offset. The server never
-  fills it in, because it is part of the event's identity.
-- Acceptance window: `now() - 35 days <= occurred_at <= now() + 5 minutes`.
-  Both bounds are configurable (`ACCEPT_WINDOW_DAYS`, `FUTURE_SKEW_SECONDS`).
-- `value`: finite and `>= 0`. Send it as a string for exact decimals. JSON
-  numbers are accepted too.
-- `properties`: optional JSON object, at most 2 KB serialized. Stored, not
-  aggregated.
+- `occurred_at`: required, an RFC 3339 string with an offset. Naive
+  timestamps and epoch numbers are rejected. The server never fills it in,
+  because it is part of the event's identity.
+- Acceptance window: `now - 35 days <= occurred_at <= now + 5 minutes`, both
+  ends inclusive. Both bounds are configurable (`ACCEPT_WINDOW_DAYS`,
+  `FUTURE_SKEW_SECONDS`).
+- `value`: finite, `>= 0`, and at most 40 significant digits (which also
+  bounds the exponent, so values like `1e100000` never reach `numeric`). Send
+  it as a string for exact decimals. JSON numbers are accepted but are parsed
+  as floats, so they are only exact up to about 17 digits.
+- `properties`: optional JSON object, at most 2 KB as compact UTF-8 JSON. It
+  must not contain NUL characters (`jsonb` cannot store `\u0000`) or
+  non-finite numbers. Stored, not aggregated.
+
+Errors use FastAPI's standard 422 shape, with the batch index in each `loc`:
+`{"detail": [{"loc": ["body", "events", 3, "value"], "msg": "...", "type": "..."}]}`.
+Input values are not echoed back.
+
+Database unavailability, on any endpoint including the auth lookup, is
+answered with `503 {"detail": "Database unavailable, retry later"}` and
+`Retry-After: 5` by one app-wide exception handler. That covers connection
+failures, a lost connection (SQLSTATE class 08), pool acquire timeouts
+(`DB_ACQUIRE_TIMEOUT`, default 5 s), too many connections, and server
+startup or shutdown. A statement timeout is deliberately not mapped: it is
+about the request, not availability.
 
 Idempotency contract: an event's identity is `(event_id, occurred_at)` within
 a tenant. Retrying the same payload is always safe. Resending the same identity
 with a different meter or value is a client bug: the first write wins and the
-event counts as a duplicate.
+event counts as a duplicate. Within one batch, the first occurrence wins.
 
-The insert is one statement inside a short transaction:
+The insert is one statement inside a short transaction, opened by the
+`tenant_txn` helper (`BEGIN` plus `set_config`). The statement below is the
+final form. Until the rollup lands (commit 7), it ends after the events
+insert with `SELECT count(*)` over the inserted rows.
 
 ```sql
 BEGIN;
@@ -220,10 +243,11 @@ SELECT set_config('app.tenant_id', $1::text, true);   -- for RLS
 
 WITH ins AS (
     INSERT INTO events (tenant_id, event_id, meter, occurred_at, value, properties)
-    SELECT $1, e.event_id, e.meter, e.occurred_at, e.value, e.properties
-    FROM unnest($2::text[], $3::text[], $4::timestamptz[], $5::numeric[], $6::jsonb[])
-         AS e(event_id, meter, occurred_at, value, properties)
-    ORDER BY e.occurred_at, e.event_id     -- same lock order across batches
+    SELECT $1, e.event_id, e.meter, e.occurred_at, e.value, e.properties::jsonb
+    FROM unnest($2::text[], $3::text[], $4::timestamptz[], $5::numeric[], $6::text[])
+         WITH ORDINALITY AS e(event_id, meter, occurred_at, value, properties, ord)
+    ORDER BY e.occurred_at, e.event_id, e.ord  -- same lock order across batches;
+                                               -- first occurrence in a batch wins
     ON CONFLICT DO NOTHING
     RETURNING meter, occurred_at, value    -- only rows actually inserted
 )
@@ -241,6 +265,9 @@ COMMIT;
 - `accepted = sum(event_count)` over the returned rows, and
   `duplicates = batch size - accepted`. The response is `200 {accepted, duplicates}`.
 - Duplicates inside one batch are fine with `DO NOTHING`.
+- Without the `ORDER BY`, overlapping batches sent in parallel deadlock. The
+  concurrency test reproduces this reliably when the line is removed.
+- `properties` travel as `text[]` and are cast to `jsonb` in SQL.
 - Deltas come only from rows that were actually inserted, so a retried batch
   adds nothing to the rollup.
 - Events and their deltas commit together. A delta is visible if and only if
@@ -381,6 +408,10 @@ API keys
   the cache. Found rows live 60 s and unknown `key_id`s 5 s. It is an LRU
   capped at 10,000 entries, so random keys cannot grow memory without bound.
   Revoking a key takes effect within 60 s.
+- That 60 s applies to each API process on its own: every uvicorn worker has
+  its own cache, so after a revoke each worker may accept the key until its
+  cached row expires. There is no cross-process invalidation in v1; anything
+  stricter would need a shared signal (for example `LISTEN/NOTIFY`).
 - `require_scope("ingest" | "read")` is the FastAPI dependency. It returns a
   `Principal(tenant_id, key_id, scopes)`. Every authentication failure
   (missing header, other scheme, malformed, unknown, revoked, wrong secret)

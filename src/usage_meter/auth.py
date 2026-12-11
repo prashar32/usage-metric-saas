@@ -110,13 +110,15 @@ class KeyLookup(Protocol):
 class PoolKeyLookup:
     """Looks keys up through auth_lookup_key, on the API's meter_app pool."""
 
-    def __init__(self, pool: asyncpg.Pool[asyncpg.Record]) -> None:
+    def __init__(self, pool: asyncpg.Pool[asyncpg.Record], *, acquire_timeout: float) -> None:
         self._pool = pool
+        self._acquire_timeout = acquire_timeout
 
     async def __call__(self, key_id: str) -> KeyRecord | None:
-        row = await self._pool.fetchrow(
-            "SELECT tenant_id, secret_hash, scopes FROM auth_lookup_key($1)", key_id
-        )
+        async with self._pool.acquire(timeout=self._acquire_timeout) as conn:
+            row = await conn.fetchrow(
+                "SELECT tenant_id, secret_hash, scopes FROM auth_lookup_key($1)", key_id
+            )
         if row is None:
             return None
         return KeyRecord(

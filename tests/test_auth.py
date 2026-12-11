@@ -37,7 +37,7 @@ async def test_valid_keys_resolve_to_their_own_tenant(
 ) -> None:
     tenant_a, key_a = await _tenant_with_key(owner_conn, ["read"])
     tenant_b, key_b = await _tenant_with_key(owner_conn, ["read"])
-    app = auth_test_app(Authenticator(PoolKeyLookup(app_pool)))
+    app = auth_test_app(Authenticator(PoolKeyLookup(app_pool, acquire_timeout=5)))
 
     response_a = await _get(app, "/_test/read", _bearer(key_a))
     response_b = await _get(app, "/_test/read", _bearer(key_b))
@@ -57,7 +57,7 @@ async def test_every_auth_failure_gets_the_identical_401(
     prefix, key_id, secret = valid.split("_", 2)
     wrong_secret = f"{prefix}_{key_id}_{('B' if secret[0] == 'A' else 'A') + secret[1:]}"
 
-    app = auth_test_app(Authenticator(PoolKeyLookup(app_pool)))
+    app = auth_test_app(Authenticator(PoolKeyLookup(app_pool, acquire_timeout=5)))
     # Warm the cache with the valid key first: the wrong secret must still fail.
     assert (await _get(app, "/_test/read", _bearer(valid))).status_code == 200
 
@@ -79,7 +79,7 @@ async def test_every_auth_failure_gets_the_identical_401(
 
 async def test_wrong_scope_gets_403(owner_conn: asyncpg.Connection, app_pool: asyncpg.Pool) -> None:
     _, ingest_only = await _tenant_with_key(owner_conn, ["ingest"])
-    app = auth_test_app(Authenticator(PoolKeyLookup(app_pool)))
+    app = auth_test_app(Authenticator(PoolKeyLookup(app_pool, acquire_timeout=5)))
 
     allowed = await _get(app, "/_test/ingest", _bearer(ingest_only))
     denied = await _get(app, "/_test/read", _bearer(ingest_only))
@@ -94,7 +94,7 @@ async def test_revocation_takes_effect_after_the_cache_ttl(
 ) -> None:
     _, key = await _tenant_with_key(owner_conn, ["read"])
     clock = FakeClock()
-    app = auth_test_app(Authenticator(PoolKeyLookup(app_pool), clock=clock))
+    app = auth_test_app(Authenticator(PoolKeyLookup(app_pool, acquire_timeout=5), clock=clock))
     assert (await _get(app, "/_test/read", _bearer(key))).status_code == 200
 
     assert await admin.revoke_key(owner_conn, key.split("_", 2)[1]) is True
